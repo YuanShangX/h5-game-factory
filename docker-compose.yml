@@ -1,0 +1,114 @@
+name: h5-game-factory
+
+x-platform-environment: &platform-environment
+  DATABASE_URL: postgresql://factory:${POSTGRES_PASSWORD_URL:-factory-dev-password}@postgres:5432/h5factory?schema=public
+  REDIS_URL: redis://redis:6379
+  AGENT_EXECUTION_MODE: host-bridge
+  AGENT_RUNTIME: ${AGENT_RUNTIME:-codex-cli}
+  AGENT_MODEL: ${AGENT_MODEL:-}
+  AGENT_REASONING_EFFORT: ${AGENT_REASONING_EFFORT:-}
+  SOURCE_DIR: /app/source
+  SKILLS_ROOT: /app/source/skills
+  GLOBAL_PROMPT_PATH: /app/source/prompts/Global-Prompt.md
+  IDEAS_CSV: /app/source/ideas/创意玩法清单.csv
+  OUTPUT_DIR: /app/batches
+  LOG_DIR: /app/logs
+  WORKFLOW_BATCH_SIZE: ${WORKFLOW_BATCH_SIZE:-20}
+  WORKFLOW_MAX_CONCURRENCY: ${WORKFLOW_MAX_CONCURRENCY:-3}
+  WORKFLOW_MAX_REPAIRS: ${WORKFLOW_MAX_REPAIRS:-3}
+  WORKFLOW_TASK_TIMEOUT_MS: ${WORKFLOW_TASK_TIMEOUT_MS:-7200000}
+  API_CALLS_PER_MINUTE: ${API_CALLS_PER_MINUTE:-30}
+  MONTHLY_BUDGET_USD: ${MONTHLY_BUDGET_USD:-100}
+  H5_EDGE_PATH: /usr/bin/chromium
+  H5_HARNESS_BROWSER: /usr/bin/chromium
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: h5factory
+      POSTGRES_USER: factory
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-factory-dev-password}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U factory -d h5factory"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    ports:
+      - "127.0.0.1:${CLI_BRIDGE_REDIS_PORT:-16379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  api:
+    build:
+      context: .
+      target: server
+    environment:
+      <<: *platform-environment
+      PORT: 4000
+    volumes:
+      - ./source:/app/source:ro
+      - ./batches:/app/batches
+      - ./logs:/app/logs
+    ports:
+      - "127.0.0.1:${PORT:-4000}:4000"
+    command: ["sh", "-c", "npm run prisma:migrate --workspace server && npm run start --workspace server"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    mem_limit: 1g
+    cpus: 1.0
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: .
+      target: server
+    environment:
+      <<: *platform-environment
+      PLATFORM_ROLE: worker
+    volumes:
+      - ./source:/app/source:ro
+      - ./batches:/app/batches
+      - ./logs:/app/logs
+    command: ["npm", "run", "worker", "--workspace", "server"]
+    depends_on:
+      api:
+        condition: service_healthy
+    mem_limit: 3g
+    cpus: 3.0
+    restart: unless-stopped
+
+  web:
+    build:
+      context: .
+      target: web
+    environment:
+      VITE_API_PROXY_TARGET: http://api:4000
+    ports:
+      - "127.0.0.1:${WEB_PORT:-4173}:4173"
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  redis-data:

@@ -1,0 +1,3 @@
+# Source Skill Snapshots
+
+The files in this directory are preserved snapshots of the source project's earlier skills for traceability. They may contain historical limits or implementation wording. Use the root `SKILL.md`, `references/rule-sources.md`, and the copied scripts as the active workflow. In the current project profile, the main package limit is 20 MB excluding `cover/` unless a newer official source says otherwise.

@@ -1,0 +1,4 @@
+interface:
+  display_name: "H5 Package Audit Workflow"
+  short_description: "Audit, delegate repairs, and recheck offline H5 packages"
+  default_prompt: "Use $h5-package-audit-workflow to audit these H5 game packages and produce evidence-backed pass/fail results."

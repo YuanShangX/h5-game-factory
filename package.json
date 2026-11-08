@@ -1,0 +1,27 @@
+{
+  "name": "h5-game-factory",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": [
+    "server",
+    "web"
+  ],
+  "scripts": {
+    "start": "node scripts/start-hybrid.mjs",
+    "runner": "node scripts/run-host.mjs",
+    "stack": "node scripts/compose.mjs",
+    "start:native": "node scripts/start-local.mjs",
+    "doctor": "node scripts/doctor.mjs",
+    "doctor:native": "node scripts/doctor-native.mjs",
+    "services:start": "node scripts/start-services.mjs",
+    "test:launcher": "node --test scripts/local-tools.test.mjs scripts/hybrid-tools.test.mjs",
+    "test:codex": "node server/scripts/codex-smoke.mjs",
+    "dev:server": "npm run dev --workspace server",
+    "dev:web": "npm run dev --workspace web",
+    "build": "npm run build --workspace server && npm run build --workspace web",
+    "test": "npm run test --workspace server",
+    "db:generate": "npm run prisma:generate --workspace server",
+    "db:migrate": "node scripts/compose.mjs exec -T api npm run prisma:migrate --workspace server",
+    "db:migrate:native": "node scripts/db-migrate.mjs"
+  }
+}

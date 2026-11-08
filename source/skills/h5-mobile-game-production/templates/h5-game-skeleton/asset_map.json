@@ -1,0 +1,6 @@
+{
+  "assets": [
+    {"id":"icon","url":"icon.png","type":"image","subtype":"icon","aspect_ratio":"1:1","prompt":"Placeholder 512x512 game icon; replace before production release."},
+    {"id":"cover_poster","url":"cover/poster.jpg","type":"image","subtype":"poster","aspect_ratio":"9:16","prompt":"Placeholder cover poster; replace with production key art before release."}
+  ]
+}

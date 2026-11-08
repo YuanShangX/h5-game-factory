@@ -1,0 +1,380 @@
+{
+  "assets": [
+    {
+      "id": "bg_sky_city",
+      "url": "assets/images/sky_city.jpg",
+      "type": "image",
+      "subtype": "background",
+      "aspect_ratio": "9:16",
+      "prompt": "AI-generated cute 2.5D Q-version floating sky railway city background for gameplay."
+    },
+    {
+      "id": "key_art",
+      "url": "assets/images/key_art.jpg",
+      "type": "image",
+      "subtype": "background",
+      "aspect_ratio": "4:5",
+      "prompt": "AI-generated 2.5D Q-version Cloudrail Dispatch key art used for the home screen."
+    },
+    {
+      "id": "train_blue",
+      "url": "assets/images/trains/blue.png",
+      "type": "image",
+      "subtype": "sprite",
+      "aspect_ratio": "~2:1",
+      "prompt": "AI-generated isolated 2.5D Q-version blue train sprite, derived from the approved train asset sheet."
+    },
+    {
+      "id": "train_red",
+      "url": "assets/images/trains/red.png",
+      "type": "image",
+      "subtype": "sprite",
+      "aspect_ratio": "~2:1",
+      "prompt": "AI-generated isolated 2.5D Q-version red train sprite, derived from the approved train asset sheet."
+    },
+    {
+      "id": "train_yellow",
+      "url": "assets/images/trains/yellow.png",
+      "type": "image",
+      "subtype": "sprite",
+      "aspect_ratio": "~2:1",
+      "prompt": "AI-generated isolated 2.5D Q-version yellow train sprite, derived from the approved train asset sheet."
+    },
+    {
+      "id": "train_hazard",
+      "url": "assets/images/trains/hazard.png",
+      "type": "image",
+      "subtype": "sprite",
+      "aspect_ratio": "~2:1",
+      "prompt": "AI-generated isolated 2.5D Q-version hazard train sprite, derived from the approved train asset sheet."
+    },
+    {
+      "id": "train_royal",
+      "url": "assets/images/trains/royal.png",
+      "type": "image",
+      "subtype": "sprite",
+      "aspect_ratio": "~2:1",
+      "prompt": "AI-generated isolated 2.5D Q-version royal train sprite, derived from the approved train asset sheet."
+    },
+    {
+      "id": "station_harbor",
+      "url": "assets/images/stations/harbor.png",
+      "type": "image",
+      "subtype": "sprite",
+      "aspect_ratio": "1:1",
+      "prompt": "AI-generated isolated 2.5D Q-version harbor railway station sprite, derived from the approved station asset sheet."
+    },
+    {
+      "id": "station_factory",
+      "url": "assets/images/stations/factory.png",
+      "type": "image",
+      "subtype": "sprite",
+      "aspect_ratio": "1:1",
+      "prompt": "AI-generated isolated 2.5D Q-version factory railway station sprite, derived from the approved station asset sheet."
+    },
+    {
+      "id": "station_solar",
+      "url": "assets/images/stations/solar.png",
+      "type": "image",
+      "subtype": "sprite",
+      "aspect_ratio": "1:1",
+      "prompt": "AI-generated isolated 2.5D Q-version solar railway station sprite, derived from the approved station asset sheet."
+    },
+    {
+      "id": "station_cargo",
+      "url": "assets/images/stations/cargo.png",
+      "type": "image",
+      "subtype": "sprite",
+      "aspect_ratio": "1:1",
+      "prompt": "AI-generated isolated 2.5D Q-version cargo railway station sprite, derived from the approved station asset sheet."
+    },
+    {
+      "id": "station_central",
+      "url": "assets/images/stations/central.png",
+      "type": "image",
+      "subtype": "sprite",
+      "aspect_ratio": "1:1",
+      "prompt": "AI-generated isolated 2.5D Q-version central railway station sprite, derived from the approved station asset sheet."
+    },
+    {
+      "id": "dispatcher_idle",
+      "url": "assets/images/characters/dispatcher_idle.png",
+      "type": "image",
+      "subtype": "sprite",
+      "aspect_ratio": "~3:4",
+      "prompt": "AI-generated isolated 2.5D Q-version character pose: dispatcher_idle."
+    },
+    {
+      "id": "dispatcher_point",
+      "url": "assets/images/characters/dispatcher_point.png",
+      "type": "image",
+      "subtype": "sprite",
+      "aspect_ratio": "~3:4",
+      "prompt": "AI-generated isolated 2.5D Q-version character pose: dispatcher_point."
+    },
+    {
+      "id": "dispatcher_cheer",
+      "url": "assets/images/characters/dispatcher_cheer.png",
+      "type": "image",
+      "subtype": "sprite",
+      "aspect_ratio": "~3:4",
+      "prompt": "AI-generated isolated 2.5D Q-version character pose: dispatcher_cheer."
+    },
+    {
+      "id": "dispatcher_alarm",
+      "url": "assets/images/characters/dispatcher_alarm.png",
+      "type": "image",
+      "subtype": "sprite",
+      "aspect_ratio": "~3:4",
+      "prompt": "AI-generated isolated 2.5D Q-version character pose: dispatcher_alarm."
+    },
+    {
+      "id": "corgi_idle",
+      "url": "assets/images/characters/corgi_idle.png",
+      "type": "image",
+      "subtype": "sprite",
+      "aspect_ratio": "~3:4",
+      "prompt": "AI-generated isolated 2.5D Q-version character pose: corgi_idle."
+    },
+    {
+      "id": "corgi_run",
+      "url": "assets/images/characters/corgi_run.png",
+      "type": "image",
+      "subtype": "sprite",
+      "aspect_ratio": "~3:4",
+      "prompt": "AI-generated isolated 2.5D Q-version character pose: corgi_run."
+    },
+    {
+      "id": "decor_track_straight",
+      "url": "assets/images/decor/track_straight.png",
+      "type": "image",
+      "subtype": "sprite",
+      "aspect_ratio": "1:1",
+      "prompt": "AI-generated 2.5D toy railway environment asset: track_straight."
+    },
+    {
+      "id": "decor_track_curve",
+      "url": "assets/images/decor/track_curve.png",
+      "type": "image",
+      "subtype": "sprite",
+      "aspect_ratio": "1:1",
+      "prompt": "AI-generated 2.5D toy railway environment asset: track_curve."
+    },
+    {
+      "id": "decor_track_junction",
+      "url": "assets/images/decor/track_junction.png",
+      "type": "image",
+      "subtype": "sprite",
+      "aspect_ratio": "1:1",
+      "prompt": "AI-generated 2.5D toy railway environment asset: track_junction."
+    },
+    {
+      "id": "decor_track_cross",
+      "url": "assets/images/decor/track_cross.png",
+      "type": "image",
+      "subtype": "sprite",
+      "aspect_ratio": "1:1",
+      "prompt": "AI-generated 2.5D toy railway environment asset: track_cross."
+    },
+    {
+      "id": "decor_switch_lever",
+      "url": "assets/images/decor/switch_lever.png",
+      "type": "image",
+      "subtype": "sprite",
+      "aspect_ratio": "1:1",
+      "prompt": "AI-generated 2.5D toy railway environment asset: switch_lever."
+    },
+    {
+      "id": "decor_bridge",
+      "url": "assets/images/decor/bridge.png",
+      "type": "image",
+      "subtype": "sprite",
+      "aspect_ratio": "1:1",
+      "prompt": "AI-generated 2.5D toy railway environment asset: bridge."
+    },
+    {
+      "id": "decor_tunnel",
+      "url": "assets/images/decor/tunnel.png",
+      "type": "image",
+      "subtype": "sprite",
+      "aspect_ratio": "1:1",
+      "prompt": "AI-generated 2.5D toy railway environment asset: tunnel."
+    },
+    {
+      "id": "decor_signal",
+      "url": "assets/images/decor/signal.png",
+      "type": "image",
+      "subtype": "sprite",
+      "aspect_ratio": "1:1",
+      "prompt": "AI-generated 2.5D toy railway environment asset: signal."
+    },
+    {
+      "id": "ui_pause",
+      "url": "assets/images/ui/pause.png",
+      "type": "image",
+      "subtype": "ui",
+      "aspect_ratio": "1:1",
+      "prompt": "AI-generated polished 2.5D mobile game UI icon: pause."
+    },
+    {
+      "id": "ui_play",
+      "url": "assets/images/ui/play.png",
+      "type": "image",
+      "subtype": "ui",
+      "aspect_ratio": "1:1",
+      "prompt": "AI-generated polished 2.5D mobile game UI icon: play."
+    },
+    {
+      "id": "ui_home",
+      "url": "assets/images/ui/home.png",
+      "type": "image",
+      "subtype": "ui",
+      "aspect_ratio": "1:1",
+      "prompt": "AI-generated polished 2.5D mobile game UI icon: home."
+    },
+    {
+      "id": "ui_restart",
+      "url": "assets/images/ui/restart.png",
+      "type": "image",
+      "subtype": "ui",
+      "aspect_ratio": "1:1",
+      "prompt": "AI-generated polished 2.5D mobile game UI icon: restart."
+    },
+    {
+      "id": "ui_sound_on",
+      "url": "assets/images/ui/sound_on.png",
+      "type": "image",
+      "subtype": "ui",
+      "aspect_ratio": "1:1",
+      "prompt": "AI-generated polished 2.5D mobile game UI icon: sound_on."
+    },
+    {
+      "id": "ui_sound_off",
+      "url": "assets/images/ui/sound_off.png",
+      "type": "image",
+      "subtype": "ui",
+      "aspect_ratio": "1:1",
+      "prompt": "AI-generated polished 2.5D mobile game UI icon: sound_off."
+    },
+    {
+      "id": "ui_freeze",
+      "url": "assets/images/ui/freeze.png",
+      "type": "image",
+      "subtype": "ui",
+      "aspect_ratio": "1:1",
+      "prompt": "AI-generated polished 2.5D mobile game UI icon: freeze."
+    },
+    {
+      "id": "ui_auto",
+      "url": "assets/images/ui/auto.png",
+      "type": "image",
+      "subtype": "ui",
+      "aspect_ratio": "1:1",
+      "prompt": "AI-generated polished 2.5D mobile game UI icon: auto."
+    },
+    {
+      "id": "ui_repair",
+      "url": "assets/images/ui/repair.png",
+      "type": "image",
+      "subtype": "ui",
+      "aspect_ratio": "1:1",
+      "prompt": "AI-generated polished 2.5D mobile game UI icon: repair."
+    },
+    {
+      "id": "ui_warning",
+      "url": "assets/images/ui/warning.png",
+      "type": "image",
+      "subtype": "ui",
+      "aspect_ratio": "1:1",
+      "prompt": "AI-generated polished 2.5D mobile game UI icon: warning."
+    },
+    {
+      "id": "ui_combo",
+      "url": "assets/images/ui/combo.png",
+      "type": "image",
+      "subtype": "ui",
+      "aspect_ratio": "1:1",
+      "prompt": "AI-generated polished 2.5D mobile game UI icon: combo."
+    },
+    {
+      "id": "ui_sparkle",
+      "url": "assets/images/ui/sparkle.png",
+      "type": "image",
+      "subtype": "ui",
+      "aspect_ratio": "1:1",
+      "prompt": "AI-generated polished 2.5D mobile game UI icon: sparkle."
+    },
+    {
+      "id": "ui_coin",
+      "url": "assets/images/ui/coin.png",
+      "type": "image",
+      "subtype": "ui",
+      "aspect_ratio": "1:1",
+      "prompt": "AI-generated polished 2.5D mobile game UI icon: coin."
+    },
+    {
+      "id": "audio_bgm",
+      "url": "assets/audio/bgm.mp3",
+      "type": "audio",
+      "subtype": "bgm",
+      "aspect_ratio": "n/a",
+      "prompt": "Programmatically synthesized original bgm audio for Cloudrail Dispatch: bgm."
+    },
+    {
+      "id": "audio_switch",
+      "url": "assets/audio/switch.mp3",
+      "type": "audio",
+      "subtype": "sfx",
+      "aspect_ratio": "n/a",
+      "prompt": "Programmatically synthesized original sfx audio for Cloudrail Dispatch: switch."
+    },
+    {
+      "id": "audio_delivery",
+      "url": "assets/audio/delivery.mp3",
+      "type": "audio",
+      "subtype": "sfx",
+      "aspect_ratio": "n/a",
+      "prompt": "Programmatically synthesized original sfx audio for Cloudrail Dispatch: delivery."
+    },
+    {
+      "id": "audio_combo",
+      "url": "assets/audio/combo.mp3",
+      "type": "audio",
+      "subtype": "sfx",
+      "aspect_ratio": "n/a",
+      "prompt": "Programmatically synthesized original sfx audio for Cloudrail Dispatch: combo."
+    },
+    {
+      "id": "audio_crash",
+      "url": "assets/audio/crash.mp3",
+      "type": "audio",
+      "subtype": "sfx",
+      "aspect_ratio": "n/a",
+      "prompt": "Programmatically synthesized original sfx audio for Cloudrail Dispatch: crash."
+    },
+    {
+      "id": "audio_warning",
+      "url": "assets/audio/warning.mp3",
+      "type": "audio",
+      "subtype": "sfx",
+      "aspect_ratio": "n/a",
+      "prompt": "Programmatically synthesized original sfx audio for Cloudrail Dispatch: warning."
+    },
+    {
+      "id": "audio_skill",
+      "url": "assets/audio/skill.mp3",
+      "type": "audio",
+      "subtype": "sfx",
+      "aspect_ratio": "n/a",
+      "prompt": "Programmatically synthesized original sfx audio for Cloudrail Dispatch: skill."
+    },
+    {
+      "id": "audio_ui",
+      "url": "assets/audio/ui.mp3",
+      "type": "audio",
+      "subtype": "sfx",
+      "aspect_ratio": "n/a",
+      "prompt": "Programmatically synthesized original sfx audio for Cloudrail Dispatch: ui."
+    }
+  ]
+}

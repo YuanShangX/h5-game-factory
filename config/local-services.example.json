@@ -1,0 +1,6 @@
+{
+  "postgresBin": "C:/Program Files/PostgreSQL/18/bin",
+  "postgresData": "database/postgres",
+  "wslRedisDistribution": "Ubuntu",
+  "wslRedisData": "/var/lib/h5-game-factory/redis"
+}

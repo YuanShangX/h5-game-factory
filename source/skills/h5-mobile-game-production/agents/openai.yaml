@@ -1,0 +1,15 @@
+interface:
+  display_name: h5 mobile game production
+  short_description: Design, implement, art-direct, QA, audit, and package production-quality
+    offline portrait H5 mobile games under the bundled platform rules. Use for end-to-end
+    H5 game creation, game-plan refinement, AI-generated 2.5D asset pipelines, Canvas/PixiJS/Three.js
+    implementation, compliance audits, and batch ZIP packaging.
+  icon_small: assets/icon.svg
+  icon_large: assets/icon.svg
+policy:
+  products:
+  - chatgpt
+  - codex
+  - api
+  - atlas
+  allow_implicit_invocation: true

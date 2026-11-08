@@ -1,0 +1,9 @@
+{
+  "name": "Template-Game",
+  "short_name": "Template-Game",
+  "shortDescription": "A polished portrait H5 mobile game.",
+  "version": "1.0.0",
+  "category": "arcade",
+  "languages": ["en"],
+  "cover": {"poster": "cover/poster.jpg"}
+}

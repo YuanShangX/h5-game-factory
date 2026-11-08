@@ -1,0 +1,13 @@
+{
+  "schema": "audited-runtime-lock/v1",
+  "entries": [{
+    "name": "phaser",
+    "version": "4.2.1",
+    "path": "vendor/phaser.min.js",
+    "sha256": "66348b1b5141e49b7d5ebbe688cddcb502eab1cb00f21c538686a5b2c5abe4de",
+    "commit": "02d8931b626d9764c133cbb3fbf99966c03c757c",
+    "source": "https://raw.githubusercontent.com/phaserjs/phaser/02d8931b626d9764c133cbb3fbf99966c03c757c/dist/phaser.min.js",
+    "license": "MIT",
+    "scope": "Exclude the unmodified library from authored-code static API checks; runtime API and network probes remain mandatory."
+  }]
+}

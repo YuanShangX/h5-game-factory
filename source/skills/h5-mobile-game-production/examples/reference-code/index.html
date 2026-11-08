@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+  <meta name="theme-color" content="#2c70c9">
+  <title>Cloudrail-Dispatch</title>
+  <link rel="stylesheet" href="css/game.css">
+</head>
+<body>
+  <div id="app">
+    <canvas id="gameCanvas" width="720" height="1280" aria-label="Cloudrail Dispatch game canvas"></canvas>
+
+    <div id="loading" class="overlay active solid">
+      <div class="loading-card">
+        <div class="wing-mark">✦</div>
+        <h1>CLOUDRAIL</h1>
+        <p>Preparing the sky lines...</p>
+        <div class="loader"><i id="loadBar"></i></div>
+      </div>
+    </div>
+
+    <section id="homeScreen" class="overlay screen hidden">
+      <div class="home-brand">
+        <span class="eyebrow">SKY RAILWAY CONTROL</span>
+        <h1>CLOUDRAIL</h1>
+        <h2>DISPATCH</h2>
+        <p>Switch the rails. Protect the city. Keep every train moving.</p>
+      </div>
+      <div class="home-actions">
+        <button id="playBtn" class="primary big">PLAY</button>
+        <button id="levelsBtn" class="glass">LEVEL SELECT</button>
+        <button id="howBtn" class="glass">HOW TO PLAY</button>
+      </div>
+      <button id="soundBtn" class="round-icon" aria-label="Sound toggle"><img src="assets/images/ui/sound_on.png" alt=""></button>
+      <div class="home-character"><img src="assets/images/characters/dispatcher_point.png" alt=""></div>
+      <div class="home-dog"><img src="assets/images/characters/corgi_idle.png" alt=""></div>
+    </section>
+
+    <section id="levelScreen" class="overlay screen hidden">
+      <div class="panel wide scroll-panel">
+        <div class="panel-head">
+          <button class="mini back-home">‹</button>
+          <div><span class="eyebrow">ROUTE MAP</span><h2>SELECT A SHIFT</h2></div>
+        </div>
+        <div id="levelGrid" class="level-grid"></div>
+      </div>
+    </section>
+
+    <section id="howScreen" class="overlay screen hidden">
+      <div class="panel tutorial-panel">
+        <div class="panel-head">
+          <button class="mini close-how">‹</button>
+          <div><span class="eyebrow">DISPATCHER MANUAL</span><h2>HOW TO PLAY</h2></div>
+        </div>
+        <div class="tutorial-art"><img src="assets/images/characters/dispatcher_point.png" alt=""></div>
+        <div class="tips">
+          <div><b>1</b><span><strong>TAP JUNCTIONS</strong><small>Switch the highlighted route before a train arrives.</small></span></div>
+          <div><b>2</b><span><strong>MATCH THE STATION</strong><small>Each train style belongs to its matching destination.</small></span></div>
+          <div><b>3</b><span><strong>SWIPE A TRAIN</strong><small>Swipe up for Turbo. Swipe down to Brake.</small></span></div>
+          <div><b>4</b><span><strong>BUILD COMBOS</strong><small>Clean deliveries charge Freeze, Auto Switch and Repair.</small></span></div>
+        </div>
+        <button class="primary close-how bottom">GOT IT</button>
+      </div>
+    </section>
+
+    <section id="pauseScreen" class="overlay screen hidden dark">
+      <div class="panel compact">
+        <span class="eyebrow">SHIFT CONTROL</span>
+        <h2>PAUSED</h2>
+        <button id="resumeBtn" class="primary">RESUME</button>
+        <button id="restartBtn" class="glass">RESTART</button>
+        <button id="pauseHowBtn" class="glass">HOW TO PLAY</button>
+        <button id="pauseHomeBtn" class="glass danger">HOME</button>
+      </div>
+    </section>
+
+    <section id="resultScreen" class="overlay screen hidden dark">
+      <div class="panel result-panel">
+        <img id="resultMascot" src="assets/images/characters/dispatcher_cheer.png" alt="">
+        <span id="resultEyebrow" class="eyebrow">SHIFT COMPLETE</span>
+        <h2 id="resultTitle">S RANK</h2>
+        <div class="result-stats">
+          <div><span>DELIVERED</span><b id="resDelivered">0</b></div>
+          <div><span>BEST COMBO</span><b id="resCombo">x0</b></div>
+          <div><span>SCORE</span><b id="resScore">0</b></div>
+        </div>
+        <button id="nextBtn" class="primary">NEXT SHIFT</button>
+        <button id="againBtn" class="glass">PLAY AGAIN</button>
+        <button id="resultHomeBtn" class="glass">HOME</button>
+      </div>
+    </section>
+
+    <div id="toast" class="toast"></div>
+    <div id="rotateNotice" class="rotate-notice"><div>↻<br><b>PORTRAIT MODE</b><small>Please rotate your device.</small></div></div>
+  </div>
+
+  <script src="js/config.js"></script>
+  <script src="js/assets.js"></script>
+  <script src="js/main.js"></script>
+</body>
+</html>

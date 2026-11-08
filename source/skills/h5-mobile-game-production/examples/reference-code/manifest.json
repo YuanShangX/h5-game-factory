@@ -1,0 +1,11 @@
+{
+  "name": "Cloudrail-Dispatch",
+  "short_name": "Cloudrail-Dispatch",
+  "shortDescription": "Route sky trains through a lively floating railway city.",
+  "version": "1.0.0",
+  "category": "arcade",
+  "languages": ["en"],
+  "cover": {
+    "poster": "cover/poster.jpg"
+  }
+}

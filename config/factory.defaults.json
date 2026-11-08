@@ -1,0 +1,18 @@
+{
+  "batchSize": 20,
+  "maxConcurrency": 3,
+  "maxRepairAttempts": 3,
+  "taskTimeoutMs": 7200000,
+  "agentRuntime": "codex-cli",
+  "agentModel": "gpt-6-astra",
+  "agentBaseUrl": "https://api.vectorecho.site/v1",
+  "imageGenMode": "simulation",
+  "imageGenModel": "gpt-image-1.5",
+  "imageGenConfigured": false,
+  "requestPerMinute": 30,
+  "budgetLimitUsd": 100,
+  "outputDir": "./batches",
+  "sourceDir": "./source",
+  "archiveFormat": "folder",
+  "createZipArchives": false
+}

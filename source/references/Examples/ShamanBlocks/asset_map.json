@@ -1,0 +1,245 @@
+{
+  "version": "1.0.0",
+  "assets": [
+    {
+      "id": "background",
+      "url": "assets/background.jpg",
+      "type": "image",
+      "subtype": "jpg",
+      "aspect_ratio": "750:1800",
+      "prompt": "Original Shaman Blocks game sprite: background; sourced from supplied Cocos project."
+    },
+    {
+      "id": "monster",
+      "url": "assets/monster.png",
+      "type": "image",
+      "subtype": "png",
+      "aspect_ratio": "691:222",
+      "prompt": "Original Shaman Blocks game sprite: monster; sourced from supplied Cocos project."
+    },
+    {
+      "id": "blocks",
+      "url": "assets/blocks.png",
+      "type": "image",
+      "subtype": "png",
+      "aspect_ratio": "1793:880",
+      "prompt": "Original Shaman Blocks game sprite: blocks; sourced from supplied Cocos project."
+    },
+    {
+      "id": "hint",
+      "url": "assets/hint.png",
+      "type": "image",
+      "subtype": "png",
+      "aspect_ratio": "52:30",
+      "prompt": "Original Shaman Blocks game sprite: hint; sourced from supplied Cocos project."
+    },
+    {
+      "id": "gridDark",
+      "url": "assets/gridDark.png",
+      "type": "image",
+      "subtype": "png",
+      "aspect_ratio": "83:83",
+      "prompt": "Original Shaman Blocks game sprite: gridDark; sourced from supplied Cocos project."
+    },
+    {
+      "id": "gridLight",
+      "url": "assets/gridLight.png",
+      "type": "image",
+      "subtype": "png",
+      "aspect_ratio": "83:83",
+      "prompt": "Original Shaman Blocks game sprite: gridLight; sourced from supplied Cocos project."
+    },
+    {
+      "id": "frameTop",
+      "url": "assets/frameTop.png",
+      "type": "image",
+      "subtype": "png",
+      "aspect_ratio": "696:47",
+      "prompt": "Original Shaman Blocks game sprite: frameTop; sourced from supplied Cocos project."
+    },
+    {
+      "id": "frameSides",
+      "url": "assets/frameSides.png",
+      "type": "image",
+      "subtype": "png",
+      "aspect_ratio": "17:819",
+      "prompt": "Original Shaman Blocks game sprite: frameSides; sourced from supplied Cocos project."
+    },
+    {
+      "id": "frameBottom",
+      "url": "assets/frameBottom.png",
+      "type": "image",
+      "subtype": "png",
+      "aspect_ratio": "696:96",
+      "prompt": "Original Shaman Blocks game sprite: frameBottom; sourced from supplied Cocos project."
+    },
+    {
+      "id": "base",
+      "url": "assets/base.png",
+      "type": "image",
+      "subtype": "png",
+      "aspect_ratio": "125:96",
+      "prompt": "Original Shaman Blocks game sprite: base; sourced from supplied Cocos project."
+    },
+    {
+      "id": "hammer",
+      "url": "assets/hammer.png",
+      "type": "image",
+      "subtype": "png",
+      "aspect_ratio": "82:97",
+      "prompt": "Original Shaman Blocks game sprite: hammer; sourced from supplied Cocos project."
+    },
+    {
+      "id": "coin",
+      "url": "assets/coin.png",
+      "type": "image",
+      "subtype": "png",
+      "aspect_ratio": "64:63",
+      "prompt": "Original Shaman Blocks game sprite: coin; sourced from supplied Cocos project."
+    },
+    {
+      "id": "sprite1",
+      "url": "assets/sprite1.png",
+      "type": "image",
+      "subtype": "png",
+      "aspect_ratio": "105:80",
+      "prompt": "Original Shaman Blocks game sprite: sprite1; sourced from supplied Cocos project."
+    },
+    {
+      "id": "sprite2",
+      "url": "assets/sprite2.png",
+      "type": "image",
+      "subtype": "png",
+      "aspect_ratio": "105:80",
+      "prompt": "Original Shaman Blocks game sprite: sprite2; sourced from supplied Cocos project."
+    },
+    {
+      "id": "sprite3",
+      "url": "assets/sprite3.png",
+      "type": "image",
+      "subtype": "png",
+      "aspect_ratio": "105:80",
+      "prompt": "Original Shaman Blocks game sprite: sprite3; sourced from supplied Cocos project."
+    },
+    {
+      "id": "sprite4",
+      "url": "assets/sprite4.png",
+      "type": "image",
+      "subtype": "png",
+      "aspect_ratio": "105:80",
+      "prompt": "Original Shaman Blocks game sprite: sprite4; sourced from supplied Cocos project."
+    },
+    {
+      "id": "sprite5",
+      "url": "assets/sprite5.png",
+      "type": "image",
+      "subtype": "png",
+      "aspect_ratio": "105:80",
+      "prompt": "Original Shaman Blocks game sprite: sprite5; sourced from supplied Cocos project."
+    },
+    {
+      "id": "hand",
+      "url": "assets/hand.png",
+      "type": "image",
+      "subtype": "png",
+      "aspect_ratio": "165:155",
+      "prompt": "Original Shaman Blocks game sprite: hand; sourced from supplied Cocos project."
+    },
+    {
+      "id": "bgm",
+      "url": "assets/bgm.mp3",
+      "type": "audio",
+      "subtype": "mp3",
+      "aspect_ratio": "0:0",
+      "prompt": "Original offline game sound effect: bgm."
+    },
+    {
+      "id": "move",
+      "url": "assets/move.mp3",
+      "type": "audio",
+      "subtype": "mp3",
+      "aspect_ratio": "0:0",
+      "prompt": "Original offline game sound effect: move."
+    },
+    {
+      "id": "drop",
+      "url": "assets/drop.mp3",
+      "type": "audio",
+      "subtype": "mp3",
+      "aspect_ratio": "0:0",
+      "prompt": "Original offline game sound effect: drop."
+    },
+    {
+      "id": "clear",
+      "url": "assets/clear.mp3",
+      "type": "audio",
+      "subtype": "mp3",
+      "aspect_ratio": "0:0",
+      "prompt": "Original offline game sound effect: clear."
+    },
+    {
+      "id": "fail",
+      "url": "assets/fail.mp3",
+      "type": "audio",
+      "subtype": "mp3",
+      "aspect_ratio": "0:0",
+      "prompt": "Original offline game sound effect: fail."
+    },
+    {
+      "id": "tap",
+      "url": "assets/tap.mp3",
+      "type": "audio",
+      "subtype": "mp3",
+      "aspect_ratio": "0:0",
+      "prompt": "Original offline game sound effect: tap."
+    },
+    {
+      "id": "knock",
+      "url": "assets/knock.mp3",
+      "type": "audio",
+      "subtype": "mp3",
+      "aspect_ratio": "0:0",
+      "prompt": "Original offline game sound effect: knock."
+    },
+    {
+      "id": "magic",
+      "url": "assets/magic.mp3",
+      "type": "audio",
+      "subtype": "mp3",
+      "aspect_ratio": "0:0",
+      "prompt": "Original offline game sound effect: magic."
+    },
+    {
+      "id": "coins",
+      "url": "assets/coins.mp3",
+      "type": "audio",
+      "subtype": "mp3",
+      "aspect_ratio": "0:0",
+      "prompt": "Original offline game sound effect: coins."
+    },
+    {
+      "id": "start",
+      "url": "assets/start.mp3",
+      "type": "audio",
+      "subtype": "mp3",
+      "aspect_ratio": "0:0",
+      "prompt": "Original offline game sound effect: start."
+    },
+    {
+      "id": "icon",
+      "url": "icon.png",
+      "type": "image",
+      "subtype": "png",
+      "aspect_ratio": "1:1",
+      "prompt": "512px square icon composed from original monster and puzzle tiles."
+    },
+    {
+      "id": "poster",
+      "url": "cover/poster.jpg",
+      "type": "image",
+      "subtype": "jpg",
+      "aspect_ratio": "9:16",
+      "prompt": "Portrait promotional cover featuring monster and original puzzle tiles."
+    }
+  ]
+}

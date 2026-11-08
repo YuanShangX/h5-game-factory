@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Independent H5 visual review",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["reviewer", "reviewer_role", "reviewed_at", "screenshots", "viewports", "screens", "findings"],
+  "properties": {
+    "content_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "capture_manifest": { "type": "string" },
+    "capture_manifest_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "reviewer": { "type": "string", "minLength": 1 },
+    "reviewer_role": { "const": "independent-judge" },
+    "reviewed_at": { "type": "string", "format": "date-time" },
+    "screenshots": { "type": "array", "minItems": 5, "items": { "oneOf": [{ "type": "string", "minLength": 1 }, { "type": "object", "required": ["file", "sha256"], "properties": { "file": { "type": "string" }, "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" } } ] } },
+    "viewports": {
+      "type": "array",
+      "uniqueItems": true,
+      "allOf": [
+        { "contains": { "const": "320x568" } }, { "contains": { "const": "360x640" } },
+        { "contains": { "const": "375x667" } }, { "contains": { "const": "390x700" } },
+        { "contains": { "const": "430x760" } }, { "contains": { "const": "428x926" } }
+      ]
+    },
+    "screens": {
+      "type": "array",
+      "uniqueItems": true,
+      "allOf": [
+        { "contains": { "const": "home" } }, { "contains": { "const": "play" } },
+        { "contains": { "const": "complex" } }, { "contains": { "const": "lose" } },
+        { "contains": { "const": "final" } }
+      ]
+    },
+    "findings": { "type": "array", "items": { "type": "object" } }
+  }
+}

@@ -1,0 +1,12 @@
+**/node_modules
+**/dist
+**/coverage
+.env
+.env.*
+database
+config/local-services.json
+.git
+batches
+logs
+playwright-report
+test-results

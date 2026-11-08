@@ -1,0 +1,185 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum BatchStatus {
+  RUNNING
+  PAUSED
+  COMPLETED
+  NEEDS_ATTENTION
+}
+
+enum TaskStatus {
+  QUEUED
+  DEVELOPING
+  ASSET_GENERATION
+  BUILDING
+  READY_FOR_REVIEW
+  AUDITING
+  REPAIRING
+  PASSED
+  FAILED
+  NEEDS_ATTENTION
+  PAUSED
+  CANCELLED
+}
+
+model Batch {
+  id             String      @id @default(cuid())
+  code           String      @unique
+  status         BatchStatus @default(RUNNING)
+  targetCount    Int
+  completedCount Int         @default(0)
+  passedCount    Int         @default(0)
+  failedCount    Int         @default(0)
+  pipelineStage  String      @default("development")
+  supervisorStatus String    @default("idle")
+  supervisorOwner String?
+  supervisorLeaseUntil DateTime?
+  supervisorHeartbeatAt DateTime?
+  supervisorAttempt Int      @default(0)
+  reviewCursor    Int         @default(0)
+  supervisorLastError String?
+  createdAt      DateTime    @default(now())
+  completedAt    DateTime?
+  tasks          GameTask[]
+  logs           ActivityLog[]
+}
+
+model GameTask {
+  id             String     @id @default(cuid())
+  batchId        String
+  gameNumber     Int
+  ideaId         String
+  ideaDescription String
+  styleIndex     Int?
+  status         TaskStatus @default(QUEUED)
+  stage          String     @default("queued")
+  progress       Int        @default(0)
+  workerNumber   Int?
+  sessionId      String?
+  sessionRuntime String?
+  regenerateAssetId String?
+  interactiveTurnId String?
+  rebuildRequested Boolean @default(false)
+  attempt        Int        @default(0)
+  repairAttempts Int        @default(0)
+  auditAttempts  Int        @default(0)
+  lastError      String?
+  workspacePath String
+  artifactPath   String?
+  reviewStatus   String?
+  runtimeMode    String?
+  developedAt    DateTime?
+  heartbeatAt    DateTime?
+  leaseUntil     DateTime?
+  startedAt      DateTime?
+  finishedAt     DateTime?
+  createdAt      DateTime   @default(now())
+  updatedAt      DateTime   @updatedAt
+  batch          Batch      @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  logs           ActivityLog[]
+
+  @@unique([batchId, gameNumber])
+  @@index([status, createdAt])
+  @@index([ideaId])
+}
+
+model IdeaReservation {
+  ideaId      String   @id
+  sourcePath  String
+  batchId     String
+  gameTaskId  String
+  reservedAt  DateTime @default(now())
+}
+
+model Worker {
+  number       Int      @id
+  status       String   @default("idle")
+  currentTaskId String?
+  currentStage String?
+  startedAt    DateTime?
+  updatedAt    DateTime @updatedAt
+}
+
+model ActivityLog {
+  id          String   @id @default(cuid())
+  batchId     String?
+  taskId      String?
+  workerNumber Int?
+  category    String
+  stage       String?
+  level       String   @default("info")
+  message     String
+  details     Json?
+  createdAt   DateTime @default(now())
+  batch       Batch?   @relation(fields: [batchId], references: [id], onDelete: SetNull)
+  task        GameTask? @relation(fields: [taskId], references: [id], onDelete: SetNull)
+
+  @@index([createdAt])
+  @@index([batchId, taskId, workerNumber, stage])
+}
+
+model AssetGeneration {
+  id          String   @id @default(cuid())
+  taskId      String
+  assetId     String
+  prompt      String
+  status      String
+  provider    String
+  outputPath  String?
+  error       String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([taskId, createdAt])
+}
+
+model WorkflowControl {
+  id        Int      @id @default(1)
+  paused    Boolean  @default(false)
+  updatedAt DateTime @updatedAt
+}
+
+model Setting {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt
+}
+
+model SessionTurn {
+  id        String   @id @default(cuid())
+  taskId    String
+  provider  String
+  sessionId String?
+  workerNumber Int?
+  prompt    String
+  model     String?
+  reasoningEffort String?
+  status    String   @default("QUEUED")
+  error     String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@index([taskId, createdAt])
+  @@index([status])
+}
+
+model SessionEvent {
+  id        Int      @id @default(autoincrement())
+  taskId    String
+  sourceId  String?  @unique
+  type      String
+  text      String
+  at        DateTime @default(now())
+  role      String?
+  itemId    String?
+  status    String?
+  toolName  String?
+  turnId    String?
+  @@index([taskId, id])
+}

@@ -1,0 +1,16 @@
+{
+  "name": "Shaman Blocks",
+  "shortDescription": "Slide colorful monster blocks, clear full rows and beat your best score offline.",
+  "version": "1.0.0",
+  "category": "puzzle",
+  "languages": [
+    "en"
+  ],
+  "orientation": "portrait",
+  "cover": {
+    "poster": "cover/poster.jpg"
+  },
+  "icon": "icon.png",
+  "entry": "index.html",
+  "offline": true
+}

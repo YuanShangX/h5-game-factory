@@ -1,0 +1,40 @@
+{
+  "name": "h5-game-factory-server",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/api.ts",
+    "start": "node dist/api.js",
+    "worker": "node dist/worker.js",
+    "build": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "test:codex": "node scripts/codex-smoke.mjs",
+    "prisma:generate": "prisma generate",
+    "prisma:migrate": "prisma migrate deploy"
+  },
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "0.3.319",
+    "@earendil-works/pi-ai": "1.5.0",
+    "@earendil-works/pi-coding-agent": "1.5.0",
+    "@openai/codex-sdk": "0.167.0",
+    "@prisma/client": "^6.18.0",
+    "bullmq": "^5.58.5",
+    "csv-parse": "^6.1.0",
+    "dotenv": "^16.6.1",
+    "express": "^5.1.0",
+    "iconv-lite": "^0.6.3",
+    "ioredis": "^5.7.0",
+    "prisma": "^6.19.3",
+    "sharp": "^0.34.4",
+    "zod": "^4.1.12"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.3",
+    "@types/iconv-lite": "^0.0.1",
+    "@types/node": "^22.19.0",
+    "tsx": "^4.20.6",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.4"
+  }
+}
