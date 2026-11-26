@@ -22,7 +22,10 @@ RUN npm ci
 COPY source/skills/h5-mobile-game-production/scripts/requirements.txt /tmp/game-requirements.txt
 RUN python3 -m venv /opt/factory-venv
 ENV PATH="/opt/factory-venv/bin:${PATH}"
-RUN pip install --no-cache-dir -r /tmp/game-requirements.txt \
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libatomic1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir -r /tmp/game-requirements.txt \
     && python -m playwright install chromium
 COPY server ./server
 COPY web ./web

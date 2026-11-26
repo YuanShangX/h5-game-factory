@@ -14,6 +14,7 @@ import { getTaskSession, queueSessionMessage, interruptSessionTurn } from "./ses
 import { queueAssetRegeneration } from "./production.js";
 import { readIdeasCsv } from "./ideas.js";
 import { getCliInstall, queueCliInstall } from "./cli-bridge/install.js";
+import { inspectTaskWorkspace, resolveTaskPreviewFile, summarizeTaskVisuals } from "./task-preview.js";
 
 validateConfig();
 await ensureRuntimeRows();
@@ -147,15 +148,57 @@ app.post("/api/production/resume", async (_req, res) => {
 app.get("/api/tasks", async (req, res) => {
   const batchId = typeof req.query.batchId === "string" ? req.query.batchId : undefined;
   const status = typeof req.query.status === "string" ? req.query.status : undefined;
-  const tasks = await prisma.gameTask.findMany({ where: { batchId, status: status as never }, orderBy: [{ batch: { createdAt: "desc" } }, { gameNumber: "asc" }], include: { batch: { select: { code: true } } } });
+  const rawTasks = await prisma.gameTask.findMany({ where: { batchId, status: status as never }, orderBy: [{ batch: { createdAt: "desc" } }, { gameNumber: "asc" }], include: { batch: { select: { code: true } } } });
+  const tasks = await Promise.all(rawTasks.map(async (task, index) => (
+    index < 60 ? { ...task, ...(await summarizeTaskVisuals(config.productionRoot, task)) } : task
+  )));
   res.json({ tasks });
 });
 
 app.get("/api/tasks/:id", async (req, res) => {
   const task = await prisma.gameTask.findUnique({ where: { id: req.params.id }, include: { batch: { select: { code: true, status: true } }, logs: { orderBy: { createdAt: "desc" }, take: 100 } } });
   if (!task) return res.status(404).json({ error: "Task not found" });
+  const [assets, visuals] = await Promise.all([
+    prisma.assetGeneration.findMany({ where: { taskId: task.id }, orderBy: { createdAt: "desc" } }),
+    summarizeTaskVisuals(config.productionRoot, task),
+  ]);
+  res.json({ task: { ...task, ...visuals }, logs: task.logs, assets });
+});
+
+app.get("/api/tasks/:id/workspace", async (req, res) => {
+  const task = await prisma.gameTask.findUnique({ where: { id: req.params.id }, include: { batch: { select: { code: true } } } });
+  if (!task) return res.status(404).json({ error: "Task not found" });
   const assets = await prisma.assetGeneration.findMany({ where: { taskId: task.id }, orderBy: { createdAt: "desc" } });
-  res.json({ task, logs: task.logs, assets });
+  const snapshot = await inspectTaskWorkspace(config.productionRoot, task, assets);
+  res.json(snapshot);
+});
+
+app.use("/api/tasks/:id/preview", async (req, res) => {
+  if (req.method !== "GET" && req.method !== "HEAD") return res.status(405).json({ error: "Method not allowed" });
+  const rawSubPath = req.path.replace(/^\/+/, "");
+  if (!rawSubPath && !req.originalUrl.split("?")[0]!.endsWith("/")) {
+    return res.redirect(302, `/api/tasks/${encodeURIComponent(req.params.id)}/preview/index.html`);
+  }
+  let decodedSubPath = rawSubPath;
+  try {
+    decodedSubPath = decodeURIComponent(rawSubPath);
+  } catch {
+    return res.status(400).json({ error: "Invalid preview path encoding" });
+  }
+  const task = await prisma.gameTask.findUnique({ where: { id: req.params.id }, include: { batch: { select: { code: true } } } });
+  if (!task) return res.status(404).json({ error: "Task not found" });
+  try {
+    const resolved = await resolveTaskPreviewFile(config.productionRoot, task, decodedSubPath || "index.html");
+    if (!resolved) return res.status(404).json({ error: "Preview file not found" });
+    res.setHeader("Cache-Control", "no-cache");
+    res.sendFile(resolved.filePath, { dotfiles: "deny" }, (sendErr) => {
+      if (sendErr && !res.headersSent) res.status(404).json({ error: "Preview file not found" });
+    });
+  } catch (error) {
+    if (error instanceof InvalidBatchPathError) return res.status(400).json({ error: error.message });
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return res.status(404).json({ error: "Preview file not found" });
+    throw error;
+  }
 });
 
 app.post("/api/tasks/:id/retry", async (req, res) => {
