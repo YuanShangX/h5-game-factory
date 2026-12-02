@@ -18,7 +18,7 @@ import { buildPrompt } from "./agent-prompt.js";
 
 export const SESSION_QUEUE = "h5-session-turns";
 const queue = new Queue(SESSION_QUEUE, { connection: redis });
-const stoppedStatuses = ["NEEDS_ATTENTION", "FAILED", "CANCELLED", "PAUSED", "QUEUED", "READY_FOR_REVIEW"];
+const stoppedStatuses = ["NEEDS_ATTENTION", "FAILED", "CANCELLED", "PAUSED", "QUEUED", "READY_FOR_REVIEW", "PASSED"];
 export async function getTaskSession(taskId: string, after = 0) {
   const task = await prisma.gameTask.findUniqueOrThrow({ where: { id: taskId }, include: { batch: { select: { code: true, status: true } } } });
   const [events, turns, catalogs] = await Promise.all([
@@ -30,7 +30,7 @@ export async function getTaskSession(taskId: string, after = 0) {
   const provider = catalogs.providers.find((item) => item.id === (task.sessionRuntime || savedProvider?.value || config.agentMode));
   return { task, events, turns, activeTurn: turns.find((turn) => ["QUEUED", "RUNNING", "CANCELLING"].includes(turn.status)), provider,
     capabilities: { ...(provider && "capabilities" in provider ? provider.capabilities as object : {}),
-      send: config.agentExecutionMode === "host-bridge" && task.status !== "PASSED" && task.batch.status !== "COMPLETED", midTurnSteering: false },
+      send: config.agentExecutionMode === "host-bridge" && task.batch.status !== "COMPLETED", midTurnSteering: false },
     nextCursor: events.at(-1)?.id ?? after, hasMore: events.length === 500 };
 }
 
@@ -56,9 +56,11 @@ export async function queueSessionMessage(taskId: string, input: { text?: unknow
     const current = await tx.gameTask.findUniqueOrThrow({ where: { id: taskId } });
     if (!stoppedStatuses.includes(current.status) || current.workerNumber !== null || current.interactiveTurnId) throw new Error("该任务仍在执行或已有输入排队。请先暂停并等待任务释放，或取消当前任务后继续会话。");
     const row = await tx.sessionTurn.create({ data: { taskId, provider, sessionId: current.sessionRuntime ? current.sessionId : null, prompt: input.text as string, model: model || null, reasoningEffort: reasoningEffort || null } });
+    const hadPlayableBuild = current.developedAt !== null;
     const claimed = await tx.gameTask.updateMany({ where: { id: taskId, status: current.status, interactiveTurnId: null, workerNumber: null }, data: {
       interactiveTurnId: row.id, status: "NEEDS_ATTENTION", stage: "session_input_queued", developedAt: null,
-      rebuildRequested: true, reviewStatus: null, lastError: null, progress: Math.min(current.progress, 60), finishedAt: null,
+      rebuildRequested: hadPlayableBuild, rerunMode: hadPlayableBuild ? "audit_only" : null,
+      reviewStatus: null, lastError: null, progress: Math.min(current.progress, 60), finishedAt: null,
     } });
     if (!claimed.count) throw new Error("任务已被其他执行器领取，请重试。");
     await tx.batch.update({ where: { id: task.batchId }, data: { status: "NEEDS_ATTENTION", pipelineStage: "development", supervisorStatus: "waiting" } });
@@ -158,7 +160,17 @@ export async function executeSessionTurn(turnId: string) {
     },
     onEvent: async (event: import("./cli/types.js").CliEvent) => persistSessionEvent(task.id, { ...event, turnId: turn.id }),
   };
-  const prompt = await buildPrompt({ taskId: task.id, ideaId: task.ideaId, idea: task.ideaDescription, styleIndex: task.styleIndex ?? 0, workspace, stage: "develop", sessionId: turn.sessionId || undefined }, turn.prompt);
+  const prompt = await buildPrompt({
+    taskId: task.id,
+    ideaId: task.ideaId,
+    idea: task.ideaDescription,
+    styleIndex: task.styleIndex ?? 0,
+    workspace,
+    gameSlug: task.gameSlug || undefined,
+    renderMode: (task.renderMode === "2d" || task.renderMode === "3d" ? task.renderMode : "auto"),
+    stage: "develop",
+    sessionId: turn.sessionId || undefined,
+  }, turn.prompt);
   const cancellation = new AbortController();
   const cancelMonitor = setInterval(() => {
     void prisma.sessionTurn.findUnique({ where: { id: turn.id }, select: { status: true } }).then((current) => {

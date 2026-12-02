@@ -57,7 +57,12 @@ model GameTask {
   gameNumber     Int
   ideaId         String
   ideaDescription String
+  ideaSource     String     @default("csv")
   styleIndex     Int?
+  renderMode     String     @default("auto")
+  gameSlug       String?
+  packagePath    String?
+  rerunMode      String?
   status         TaskStatus @default(QUEUED)
   stage          String     @default("queued")
   progress       Int        @default(0)

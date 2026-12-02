@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { prepareAgentSettingsPatch, selectAgentPreferences, validateAgentPreferences } from "../src/runtime-preferences.js";
+import {
+  prepareAgentSettingsPatch,
+  resolveStageReasoningEffort,
+  selectAgentPreferences,
+  validateAgentPreferences,
+} from "../src/runtime-preferences.js";
 
 const defaults = { runtime: "codex-cli", model: "env-gpt", reasoningEffort: "high", cliPath: "C:/user/codex.exe" };
 
@@ -38,5 +43,25 @@ describe("provider-specific runtime preferences", () => {
   it("leaves unrelated updates alone and rejects malformed CLI values", () => {
     expect(prepareAgentSettingsPatch({}, { batchSize: 20 }, defaults)).toEqual({ batchSize: 20 });
     expect(() => prepareAgentSettingsPatch({}, { agentModel: "model\n--bad" }, defaults)).toThrow(/Invalid CLI/);
+  });
+
+  it("tiers reasoning effort by stage against supported model efforts unless user locks max effort", () => {
+    const lunaEfforts = ["low", "medium", "high", "xhigh"];
+    expect(resolveStageReasoningEffort({ stage: "plan", configuredEffort: "xhigh", supportedEfforts: lunaEfforts })).toBe("xhigh");
+    expect(resolveStageReasoningEffort({ stage: "plan", configuredEffort: "medium", supportedEfforts: lunaEfforts })).toBe("xhigh");
+    expect(resolveStageReasoningEffort({ stage: "plan", configuredEffort: "", supportedEfforts: ["low", "medium", "high"] })).toBe("high");
+    expect(resolveStageReasoningEffort({ stage: "assets", configuredEffort: "xhigh", supportedEfforts: lunaEfforts })).toBe("low");
+    expect(resolveStageReasoningEffort({ stage: "develop", renderMode: "2d", configuredEffort: "xhigh", supportedEfforts: lunaEfforts })).toBe("medium");
+    expect(resolveStageReasoningEffort({ stage: "develop", renderMode: "3d", configuredEffort: "xhigh", supportedEfforts: lunaEfforts })).toBe("high");
+    expect(resolveStageReasoningEffort({ stage: "repair", configuredEffort: "xhigh", supportedEfforts: lunaEfforts })).toBe("medium");
+    expect(resolveStageReasoningEffort({ stage: "develop", configuredEffort: "low", supportedEfforts: lunaEfforts })).toBe("low");
+    expect(
+      resolveStageReasoningEffort({
+        stage: "develop",
+        configuredEffort: "xhigh",
+        supportedEfforts: lunaEfforts,
+        stageTieringEnabled: false,
+      }),
+    ).toBe("xhigh");
   });
 });

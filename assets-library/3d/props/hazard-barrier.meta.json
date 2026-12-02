@@ -1,0 +1,11 @@
+{
+  "name": "Hazard Roadblock",
+  "tags": [
+    "obstacle",
+    "hazard",
+    "barrier",
+    "trap"
+  ],
+  "description": "High-contrast warning roadblock obstacle for runner, puzzle, and action levels.",
+  "source": "seed"
+}

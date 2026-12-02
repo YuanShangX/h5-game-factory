@@ -1,0 +1,12 @@
+{
+  "name": "Modular Stage Platform",
+  "tags": [
+    "platform",
+    "tile",
+    "ground",
+    "track",
+    "stage"
+  ],
+  "description": "2x2 modular stylized stage platform with grass top and stone trim.",
+  "source": "seed"
+}

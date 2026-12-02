@@ -50,3 +50,67 @@ export function prepareAgentSettingsPatch(current: Settings, updates: Settings, 
   profiles[next] = preferences;
   return { ...updates, agentRuntime: next, agentModel: preferences.model, agentReasoningEffort: preferences.reasoningEffort, agentCliPath: preferences.cliPath, agentProviderProfiles: profiles };
 }
+
+const EFFORT_LADDER = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"] as const;
+
+export function resolveStageReasoningEffort(options: {
+  stage: string;
+  renderMode?: string;
+  configuredEffort?: string;
+  supportedEfforts?: string[];
+  stageTieringEnabled?: boolean;
+}): string | undefined {
+  const configured = (options.configuredEffort || "").trim();
+  if (options.stageTieringEnabled === false) {
+    return configured || undefined;
+  }
+
+  const isPlanStage = options.stage === "plan" || options.stage === "greybox";
+  const targetEffort = isPlanStage
+    ? "xhigh"
+    : options.stage === "assets"
+      ? "low"
+      : options.stage === "develop" && options.renderMode === "3d"
+        ? "high"
+        : "medium";
+
+  const targetRank = EFFORT_LADDER.indexOf(targetEffort);
+  const configuredRank = configured ? EFFORT_LADDER.indexOf(configured as (typeof EFFORT_LADDER)[number]) : -1;
+
+  // Planning always targets deep xhigh creativity; other stages cap at min(configured, stageTarget).
+  const effectiveCapRank = isPlanStage
+    ? targetRank
+    : configuredRank >= 0
+      ? Math.min(configuredRank, targetRank)
+      : targetRank;
+
+  const supported = (options.supportedEfforts || []).map((s) => s.trim()).filter(Boolean);
+  if (supported.length === 0) {
+    if (isPlanStage && configuredRank >= 0) return "xhigh";
+    return configured || undefined;
+  }
+
+  // Exact match or highest supported effort <= effectiveCapRank
+  let bestCandidate: string | undefined;
+  let bestRank = -1;
+  let lowestSupported: string | undefined;
+  let lowestRank = Number.POSITIVE_INFINITY;
+
+  for (const item of supported) {
+    const rank = EFFORT_LADDER.indexOf(item as (typeof EFFORT_LADDER)[number]);
+    if (rank < 0) continue;
+    if (rank < lowestRank) {
+      lowestRank = rank;
+      lowestSupported = item;
+    }
+    if (rank <= effectiveCapRank && rank > bestRank) {
+      bestRank = rank;
+      bestCandidate = item;
+    }
+  }
+
+  if (bestCandidate) return bestCandidate;
+  if (lowestSupported) return lowestSupported;
+  if (configured && supported.includes(configured)) return configured;
+  return undefined;
+}

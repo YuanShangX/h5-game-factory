@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Check,
+  Download,
   FolderOpen,
   Gamepad2,
   LayoutGrid,
@@ -118,14 +119,14 @@ export function BatchCanvas({
           <Sparkles size={26} />
         </div>
         <div className="eyebrow">COMMAND CENTER READY</div>
-        <h2>启动你的第一批 20 款 H5 游戏生产线</h2>
+        <h2>启动单款打样或批量 H5 游戏生产线</h2>
         <p>
-          平台将从源创意台账原子锁定 20 个未使用玩法，由最多 3 个并发 Worker 调用本机官方 Agent SDK 完成创意规划、美术素材生成、编码构建与统一审核归档。
+          支持 1 款快速打样、自定义数量抽签、创意库勾选与手写新创意。每款游戏在独立的纯净包目录内完成 2D/3D 素材准备、代码实现与自动审核修复，通过后即刻可试玩可导出。
         </p>
         <div className="launchpad-actions">
           <Button size="lg" onClick={onStartProduction} disabled={busy}>
             <Plus size={17} />
-            立即启动首批生产
+            配置并启动生产
           </Button>
           <Button variant="secondary" size="lg" onClick={onOpenIdeas}>
             <Lightbulb size={16} />
@@ -147,42 +148,46 @@ export function BatchCanvas({
 
   const pipelineNodes = [
     {
-      id: 'allocation',
-      title: '创意锁定',
-      detail: `${batchTasks.length} / ${targetCount} 已分配`,
-      done: batchTasks.length >= targetCount,
-      current: batchTasks.length < targetCount,
+      id: 'greybox',
+      title: '钩子与灰盒先行',
+      detail: `${batchTasks.length} 款 · 3秒钩子+微循环`,
+      done: allDeveloped || stats.passed > 0,
+      current: !allDeveloped && (pipelineStage === 'development' || pipelineStage === 'autonomous') && stats.active > 0,
     },
     {
-      id: 'development',
-      title: '素材与开发',
-      detail: `${stats.developed} / ${targetCount} 已完成`,
+      id: 'playability',
+      title: '博弈手感门禁',
+      detail: '防挂机自赢 · 触控极速重开',
       done: allDeveloped,
-      current: !allDeveloped && (pipelineStage === 'development' || stats.active > 0 || stats.queued > 0),
+      current: batchTasks.some((t) => ['playability_gate', 'greybox_fix'].includes(String(field(t, 'stage')).toLowerCase())),
     },
     {
-      id: 'build',
-      title: '容器构建检查',
-      detail: stats.building > 0 ? `${stats.building} 款构建中` : `${stats.developed} 款已过构建屏障`,
+      id: 'assets',
+      title: '定向2D/3D资产',
+      detail: '按碰撞比例生图 · GLB/Blender',
       done: allDeveloped,
-      current: stats.building > 0,
+      current: batchTasks.some((t) => String(field(t, 'status')).toLowerCase() === 'asset_generation'),
     },
     {
-      id: 'review',
-      title: '统一审核与修复',
-      detail:
-        stats.review > 0 || stats.repairing > 0
-          ? `${stats.review} 待审 · ${stats.repairing} 修复中`
-          : `通过 ${stats.passed} 款 · 上限 ${maxRepairs} 次修复`,
+      id: 'polish',
+      title: '换装与多巴胺打磨',
+      detail: '三层对比度 · 连击升调音效',
+      done: allDeveloped,
+      current: batchTasks.some((t) => ['visual_polish', 'development', 'develop'].includes(String(field(t, 'stage')).toLowerCase())),
+    },
+    {
+      id: 'critic',
+      title: '4帧真机视觉评审',
+      detail: '390×844 四帧截图挑刺精修',
       done: allPassed,
-      current: allDeveloped && !allPassed,
+      current: batchTasks.some((t) => String(field(t, 'stage')).toLowerCase() === 'visual_critic'),
     },
     {
-      id: 'archive',
-      title: '整批交付归档',
-      detail: isCompleted ? `batches/${batchCode}/` : `需 ${targetCount} 款全部 PASS`,
-      done: isCompleted,
-      current: allPassed && !isCompleted,
+      id: 'audit',
+      title: '合规终审与导出',
+      detail: stats.passed > 0 ? `已通过 ${stats.passed}/${targetCount} 款可导出` : `上限 ${maxRepairs} 轮自动修复`,
+      done: allPassed,
+      current: (stats.review > 0 || stats.repairing > 0 || stats.building > 0) && !allPassed,
     },
   ];
 
@@ -190,12 +195,13 @@ export function BatchCanvas({
   const supervisorHeartbeat = field(batch, 'supervisorHeartbeatAt', 'supervisor_heartbeat_at');
   const supervisorError = asText(field(batch, 'supervisorLastError', 'supervisor_last_error'), '');
   const supervisorTextMap: Record<string, string> = {
-    idle: '等待全批完成开发后接管审核',
-    waiting: '等待可审游戏或协调周期',
-    running: '确定性监督器正在执行批次审核',
-    complete: '已完成整批审核与归档',
-    needs_attention: '存在需人工介入的任务',
-    paused: '监督器已暂停',
+    autonomous: '单款独立全闭环（做完即审、PASS 即刻可玩可导出，互不阻塞）',
+    idle: '等待任务进入队列',
+    waiting: '协调可审任务中',
+    running: '正在并发执行开发与审核',
+    complete: '整批全部通过并已归档',
+    needs_attention: '部分任务需人工微调（已通过的游戏可直接导出）',
+    paused: '工作流已暂停',
   };
 
   const filterTabs: Array<{ id: FilterGroup; label: string; count: number }> = [
@@ -231,6 +237,14 @@ export function BatchCanvas({
             <div className="kpi-mini-progress" title={`整批通过率 ${passPercent}%`}>
               <i style={{ width: `${passPercent}%` }} />
             </div>
+            {stats.passed > 0 && (
+              <Button asChild variant="primary" size="sm">
+                <a href={`/api/batches/${encodeURIComponent(String(batch.id))}/export`} download>
+                  <Download size={14} />
+                  导出已通过 ({stats.passed}款 .zip)
+                </a>
+              </Button>
+            )}
             {isCompleted && (
               <Button asChild variant="secondary" size="sm">
                 <a href={`/api/batches/${encodeURIComponent(String(batch.id))}/files`} target="_blank" rel="noreferrer">
@@ -355,8 +369,9 @@ export function BatchCanvas({
 
             const statusMeta = getStatusMeta(field(task, 'status', 'state'));
             const styleMeta = getStyleMeta(field(task, 'styleIndex', 'style_index'));
+            const slug = asText(field(task, 'gameSlug', 'game_slug'), '');
             const rawDesc = asText(field(task, 'ideaDescription', 'idea_description', 'title'), '未命名创意');
-            const title = ideaTitle(rawDesc, `Game-${String(slotNumber).padStart(3, '0')}`);
+            const title = ideaTitle(rawDesc, slug || `Game-${String(slotNumber).padStart(3, '0')}`);
             const ideaId = asText(field(task, 'ideaId', 'idea_id'), '—');
             const progress = Math.max(0, Math.min(100, Number(field(task, 'progress') ?? 0)));
             const workerNo = field(task, 'workerNumber', 'worker_number');
@@ -390,7 +405,7 @@ export function BatchCanvas({
                   <div className="slot-copy">
                     <h3 className="slot-title">{title}</h3>
                     <div className="slot-submeta">
-                      <span>创意 #{ideaId}</span>
+                      <span>{slug ? slug : `创意 #${ideaId}`}</span>
                       {playable && (
                         <span className="slot-playable-tag">
                           <Play size={10} />

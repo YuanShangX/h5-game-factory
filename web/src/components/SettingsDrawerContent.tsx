@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Bot, Check, Download, Gauge, Sparkles } from 'lucide-react';
+import { Bot, Check, Download, Gauge, Sparkles, Zap } from 'lucide-react';
 import { CatalogNote, ModelSelectors, useAgentCatalogs } from '../agent-catalog';
 import { asText, field, object, request, Row, rows } from '../api';
 import { Badge, Button, Card, Input, Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './primitives';
@@ -20,6 +20,8 @@ export function SettingsDrawerContent({
   const [installStates, setInstallStates] = useState<Row>({});
   const [installingProvider, setInstallingProvider] = useState('');
   const [installError, setInstallError] = useState('');
+  const [testingImage, setTestingImage] = useState(false);
+  const [imageTestResult, setImageTestResult] = useState<{ ok: boolean; text: string } | null>(null);
   const catalog = useAgentCatalogs();
   const settingsKey = JSON.stringify(settings);
 
@@ -54,9 +56,11 @@ export function SettingsDrawerContent({
       agentRuntime: 'codex-cli',
       agentModel: '',
       agentReasoningEffort: '',
+      stageTieredReasoning: true,
       assetProvider: 'codex-imagegen',
       image2BaseUrl: 'https://api.openai.com/v1',
-      image2Model: 'gpt-image-2',
+      image2Model: 'gpt-image-1',
+      blenderPath: '',
     };
     const patch: Row = Object.fromEntries(Object.entries(defaults).map(([key, fallback]) => [key, valueFor(key, fallback)]));
     const image2ApiKey = String(valueFor('image2ApiKey', '')).trim();
@@ -64,6 +68,28 @@ export function SettingsDrawerContent({
     if (valueFor('clearImage2ApiKey') === true) patch.clearImage2ApiKey = true;
     const result = await onSave(patch);
     if (result) setDirty(false);
+  };
+
+  const testImageProvider = async () => {
+    setTestingImage(true);
+    setImageTestResult(null);
+    try {
+      const payload: Row = {
+        image2BaseUrl: String(valueFor('image2BaseUrl', 'https://api.openai.com/v1')).trim(),
+        image2Model: String(valueFor('image2Model', 'gpt-image-1')).trim(),
+      };
+      const typedKey = String(valueFor('image2ApiKey', '')).trim();
+      if (typedKey) payload.image2ApiKey = typedKey;
+      const res = await request<Row>('/assets/test-provider', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      setImageTestResult({ ok: true, text: asText(res.message, '生图接口连通验证通过！') });
+    } catch (err) {
+      setImageTestResult({ ok: false, text: err instanceof Error ? err.message : '生图连通性验证失败' });
+    } finally {
+      setTestingImage(false);
+    }
   };
 
   const startInstall = async (providerId: string) => {
@@ -189,6 +215,27 @@ export function SettingsDrawerContent({
             onEffort={(v) => update('agentReasoningEffort', v)}
             disabled={simulated}
           />
+
+          <label className="setting-field setting-field-wide">
+            <span>阶段推理强度调度策略</span>
+            <Select
+              aria-label="阶段推理强度调度策略"
+              value={valueFor('stageTieredReasoning', true) === false ? 'locked' : 'tiered'}
+              onValueChange={(next) => update('stageTieredReasoning', next === 'tiered')}
+              disabled={simulated}
+            >
+              <SelectTrigger>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="tiered">按阶段智能分级（推荐：策划 xhigh 深度创意 · 2D 研发 medium / 3D high · 修复 medium）</SelectItem>
+                <SelectItem value="locked">全程强制所选推理强度（如全程锁定 xhigh，耗时显著增加）</SelectItem>
+              </SelectContent>
+            </Select>
+            <small>
+              开启智能分级可避免模型在常规文件读写时消耗数千隐藏推理 Token，单游生产速度提升 5～8 倍。
+            </small>
+          </label>
 
           <label className="setting-field setting-field-wide">
             <span>本机检测到的可执行路径（只读）</span>
@@ -343,6 +390,17 @@ export function SettingsDrawerContent({
                   <span>清除已保存的图像 API Key</span>
                 </label>
               )}
+              <div className="setting-field setting-field-wide" style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                <Button type="button" variant="secondary" size="sm" disabled={testingImage || busy} onClick={() => void testImageProvider()}>
+                  <Zap size={14} />
+                  {testingImage ? '宿主机正在调用测试…' : '测试宿主机生图连通性'}
+                </Button>
+                {imageTestResult && (
+                  <span style={{ fontSize: 12.5, color: imageTestResult.ok ? 'var(--success)' : 'var(--danger)' }}>
+                    {imageTestResult.text}
+                  </span>
+                )}
+              </div>
             </>
           )}
         </div>
@@ -350,8 +408,39 @@ export function SettingsDrawerContent({
         <div className="settings-callout">
           <Sparkles size={15} />
           <span>
-            所有素材写入各游戏独立 <code>assets/</code> 目录并校验真实文件记录，绝不使用占位图伪造通过。
+            兼容生图 API 直接由宿主机 Runner 发起请求（自动继承本机代理/网络环境），并自动完成 <code>512×512</code> 图标、<code>&lt;450KB</code> 海报与 Sprite 透明裁边入包。
           </span>
+        </div>
+      </Card>
+
+      {/* 2.5. 3D Model Library & Blender */}
+      <Card className="settings-section">
+        <div className="settings-section-head">
+          <div>
+            <div className="eyebrow">3D PIPELINE & BLENDER</div>
+            <h3>3D 模型库与 Blender 程序化建模</h3>
+          </div>
+          <Badge variant={object(field(settings, 'blenderStatus')).available ? 'default' : 'secondary'}>
+            {object(field(settings, 'blenderStatus')).available
+              ? asText(object(field(settings, 'blenderStatus')).version, 'Blender 可用')
+              : '未配置 Blender（使用模型库+预制件）'}
+          </Badge>
+        </div>
+
+        <div className="settings-grid">
+          <label className="setting-field setting-field-wide">
+            <span>本机 Blender 可执行路径（可选，如 D:\Blender\blender.exe）</span>
+            <Input
+              value={String(valueFor('blenderPath', ''))}
+              onChange={(e) => update('blenderPath', e.target.value)}
+              placeholder="留空则自动扫描默认安装目录；未安装时 3D 游戏使用本地 .glb 模型库 + Three.js 几何组合"
+            />
+            <small>
+              {object(field(settings, 'blenderStatus')).available
+                ? `已就绪：${asText(object(field(settings, 'blenderStatus')).executable)}`
+                : asText(object(field(settings, 'blenderStatus')).reason, '复杂人物/生物优先复用顶栏「3D 模型库」，简单道具/关卡场地可调用 Blender Headless 导出 .glb。')}
+            </small>
+          </label>
         </div>
       </Card>
 
@@ -394,8 +483,7 @@ export function SettingsDrawerContent({
         <div className="settings-callout">
           <Gauge size={15} />
           <span>
-            全批游戏全部完成开发后才会进入统一审核屏障；全部真实 PASS 后归档至正式批次目录。累计已执行 Agent 阶段：
-            <strong> {asText(field(settings, 'agentExecutions', 'agent_executions'), '0')}</strong>。
+            每款游戏采用双层隔离目录（<code>work/</code> 工作区 + <code>package/&lt;Game-Slug&gt;/</code> 纯净交付包），开发完成后立即并发执行静态、UTF-8 与浏览器实测审核，单款通过即刻可玩可导出。
           </span>
         </div>
       </Card>

@@ -11,6 +11,7 @@ dotenv.config({ path: path.resolve(workspaceRoot, process.env.ENV_FILE || (exist
 const sourceRoot = path.resolve(workspaceRoot, process.env.SOURCE_DIR || process.env.SOURCE_ROOT || "source");
 const outputRoot = path.resolve(workspaceRoot, process.env.OUTPUT_DIR || "batches");
 const logRoot = path.resolve(workspaceRoot, process.env.LOG_DIR || "logs");
+const assetsLibraryRoot = path.resolve(workspaceRoot, process.env.ASSETS_LIBRARY_DIR || "assets-library");
 
 export const config = {
   projectRoot: workspaceRoot,
@@ -24,11 +25,13 @@ export const config = {
   agentExecutionMode: process.env.AGENT_EXECUTION_MODE || "local",
   ideasCsvPath: path.resolve(workspaceRoot, process.env.IDEAS_CSV || process.env.IDEAS_CSV_PATH || path.join(sourceRoot, "ideas", "创意玩法清单.csv")),
   productionRoot: outputRoot,
+  assetsLibraryRoot,
   sourceRoot,
   logRoot,
   sessionRoot: path.join(logRoot, "agent-sessions"),
   skillsRoot: path.resolve(workspaceRoot, process.env.SKILLS_ROOT || path.join(sourceRoot, "skills")),
   globalPromptPath: path.resolve(workspaceRoot, process.env.GLOBAL_PROMPT_PATH || path.join(sourceRoot, "prompts", "Global-Prompt.md")),
+  blenderPath: process.env.BLENDER_PATH || "",
   agentTimeoutMs: Number(process.env.WORKFLOW_TASK_TIMEOUT_MS || process.env.AGENT_TIMEOUT_MS || 30 * 60 * 1000),
   agentModel: process.env.AGENT_MODEL || "",
   agentReasoningEffort: process.env.AGENT_REASONING_EFFORT || "",

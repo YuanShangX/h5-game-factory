@@ -13,6 +13,7 @@ import { providerDefinitions } from "../sdk/registry.js";
 import { probeSdk, runSdk, terminateSdkTask } from "../sdk/runner.js";
 import { installLocalCli, probeInstalledCli } from "./installer.js";
 import { INSTALL_LOCK_PREFIX, INSTALL_QUEUE, installStateKey, type CliInstallJob } from "./types.js";
+import { detectLocalBlender, startHostMediaWorker } from "../host-media.js";
 
 const RELEASE = "if redis.call('get',KEYS[1]) == ARGV[1] then return redis.call('del',KEYS[1]) else return 0 end";
 const RENEW = "if redis.call('get',KEYS[1]) == ARGV[1] then return redis.call('pexpire',KEYS[1],ARGV[2]) else return 0 end";
@@ -68,13 +69,16 @@ export async function startBridgeHost(options: BridgeHostOptions = {}) {
   const installWorkerRedis = bridgeRedis(redisUrl, true);
   const subscriber = bridgeRedis(redisUrl);
   const active = new Map<string, string>();
+  const assetsLibraryRoot = path.resolve(config.assetsLibraryRoot || path.join(config.projectRoot, "assets-library"));
+  const blenderStatus = options.providerCommands ? { available: false, reason: "fixture mode" } : await detectLocalBlender(undefined, cliInheritedEnvironment);
+  const mediaWorker = options.providerCommands ? null : startHostMediaWorker(redisUrl, productionRoot, cliInheritedEnvironment);
   let shuttingDown = false;
   let unhealthy = false;
   const writeHeartbeat = async () => {
     if (shuttingDown || unhealthy) return;
     const owned = await redis.eval(RENEW, 1, BRIDGE_LEADER, hostId, "20000");
     if (!owned) throw new Error("CLI Bridge leadership expired; stopping local executions");
-    const heartbeat: BridgeHeartbeat = { hostId, pid: process.pid, startedAt, heartbeatAt: new Date().toISOString(), productionRoot, sourceRoot, concurrency, providers, runningTaskIds: [...active.keys()] };
+    const heartbeat: BridgeHeartbeat = { hostId, pid: process.pid, startedAt, heartbeatAt: new Date().toISOString(), productionRoot, sourceRoot, concurrency, providers, blender: blenderStatus, runningTaskIds: [...active.keys()] };
     await redis.set(BRIDGE_HEARTBEAT, JSON.stringify(heartbeat), "EX", 15);
   };
   await writeHeartbeat();
@@ -103,8 +107,9 @@ export async function startBridgeHost(options: BridgeHostOptions = {}) {
       if (await redis.get(sessionKey) !== task.taskId) throw new Error("CLI session belongs to another game");
     };
     if (task.sessionId) await bindSession(task.sessionId);
+    const lockScope = task.operation === "assets" ? "assets" : "main";
     const taskLock = `h5-cli-bridge:task-lock:${task.taskId}`;
-    const workspaceLock = `h5-cli-bridge:workspace-lock:${createHash("sha256").update(workspace.toLowerCase()).digest("hex")}`;
+    const workspaceLock = `h5-cli-bridge:workspace-lock:${createHash("sha256").update(`${workspace.toLowerCase()}:${lockScope}`).digest("hex")}`;
     const ttl = 20_000;
     if (!await redis.set(taskLock, job.id!, "PX", ttl, "NX")) throw new Error("此游戏已有本机 CLI 执行，禁止并发重复执行。");
     if (!await redis.set(workspaceLock, job.id!, "PX", ttl, "NX")) {
@@ -135,10 +140,22 @@ export async function startBridgeHost(options: BridgeHostOptions = {}) {
     }, 1000);
     try {
       let eventNumber = 0;
+      const resolvedImages: string[] = [];
+      if (task.imagePaths?.length) {
+        for (const relImg of task.imagePaths) {
+          const candidate = path.resolve(workspace, ...relImg.split(/[\\/]/));
+          const relCheck = path.relative(workspace, candidate);
+          if (!relCheck || relCheck.startsWith("..") || path.isAbsolute(relCheck)) throw new Error("Bridge image escapes workspace");
+          resolvedImages.push(candidate);
+        }
+      }
+      const isolateMcpServers = task.isolateMcpServers ?? (Boolean(task.operation) && task.operation !== "chat");
       const executionOptions = {
         taskId: task.taskId, workspace,
-        prompt: rewriteBridgePrompt(task.prompt, sourceRoot, productionRoot),
+        prompt: rewriteBridgePrompt(task.prompt, sourceRoot, productionRoot, assetsLibraryRoot),
         sessionId: task.sessionId, model: task.model, reasoningEffort: task.reasoningEffort,
+        ...(isolateMcpServers ? { isolateMcpServers: true } : {}),
+        ...(resolvedImages.length ? { imagePaths: resolvedImages } : {}),
         timeoutMs: task.timeoutMs, env: cliInheritedEnvironment,
 
         onSessionId: async (sessionId: string) => {
@@ -248,6 +265,7 @@ export async function startBridgeHost(options: BridgeHostOptions = {}) {
       for (const taskId of active.keys()) terminate(taskId);
       await worker.close();
       await installWorker.close();
+      if (mediaWorker) await mediaWorker.close();
       await queue.close();
       await subscriber.quit();
       await redis.eval("if redis.call('get',KEYS[1]) == ARGV[1] then redis.call('del',KEYS[2]);return redis.call('del',KEYS[1]) else return 0 end", 2, BRIDGE_LEADER, BRIDGE_HEARTBEAT, hostId).catch(() => undefined);

@@ -4,8 +4,11 @@ import {
   AlertCircle,
   ArrowLeft,
   Bot,
+  Box,
+  Camera,
   Check,
   ChevronRight,
+  Download,
   ExternalLink,
   FileText,
   FolderTree,
@@ -85,19 +88,43 @@ type WorkspaceFile = {
   size: number;
   updatedAt: string;
   category: string;
+  scope?: 'package' | 'work';
+  url: string;
+};
+
+type ModelAsset = {
+  name: string;
+  path: string;
+  size: number;
+  updatedAt: string;
+  url: string;
+};
+
+type PlaytestFrame = {
+  id: string;
+  name: string;
+  label: string;
+  path: string;
+  size: number;
+  updatedAt: string;
   url: string;
 };
 
 type WorkspaceSnapshot = {
   exists: boolean;
+  isolatedPackage?: boolean;
+  gameSlug?: string | null;
   location: string | null;
   hasPlayableIndex: boolean;
   previewUrl: string | null;
+  exportUrl?: string | null;
   posterUrl: string | null;
   iconUrl: string | null;
   manifest: Record<string, unknown> | null;
   files: WorkspaceFile[];
   visualAssets: VisualAsset[];
+  modelAssets?: ModelAsset[];
+  playtestFrames?: PlaytestFrame[];
   reports: WorkspaceReport[];
 };
 
@@ -255,9 +282,9 @@ export function SessionWorkspace({
   const legacyLogs: Row[] = Array.isArray(detail.logs) ? detail.logs : [];
   const rawStatus = String(detail.status || 'QUEUED').toUpperCase();
   const stopped =
-    ['NEEDS_ATTENTION', 'FAILED', 'CANCELLED', 'PAUSED', 'QUEUED', 'READY_FOR_REVIEW'].includes(rawStatus) &&
+    ['NEEDS_ATTENTION', 'FAILED', 'CANCELLED', 'PAUSED', 'QUEUED', 'READY_FOR_REVIEW', 'PASSED'].includes(rawStatus) &&
     detail.workerNumber == null;
-  const canRetry = ['FAILED', 'NEEDS_ATTENTION', 'CANCELLED', 'PAUSED'].includes(rawStatus) && !detail.interactiveTurnId;
+  const canRetry = ['FAILED', 'NEEDS_ATTENTION', 'CANCELLED', 'PAUSED', 'READY_FOR_REVIEW', 'PASSED'].includes(rawStatus) && !detail.interactiveTurnId && detail.workerNumber == null;
   const canCancel = !['PASSED', 'CANCELLED'].includes(rawStatus) && !detail.interactiveTurnId;
 
   const sendBlocked =
@@ -453,6 +480,16 @@ export function SessionWorkspace({
     }
   };
 
+  const runStageRerun = async (mode: 'full' | 'develop_only' | 'critic_only' | 'audit_only') => {
+    setBusy(true);
+    try {
+      await onAction(`/tasks/${encodeURIComponent(id)}/rerun`, 'POST', { mode });
+      await Promise.all([onRefresh(), refreshSession(), refreshWorkspace()]);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const regenerateAsset = async (recordId: string) => {
     setBusy(true);
     try {
@@ -473,8 +510,11 @@ export function SessionWorkspace({
   );
 
   const gameNo = Number(field(detail, 'gameNumber', 'game_number') ?? 1);
-  const gameCode = `Game-${String(gameNo).padStart(3, '0')}`;
+  const gameSlug = asText(workspace?.gameSlug || field(detail, 'gameSlug', 'game_slug'), '');
+  const gameCode = gameSlug || `Game-${String(gameNo).padStart(3, '0')}`;
   const title = ideaTitle(field(detail, 'ideaDescription', 'idea_description', 'title'), gameCode);
+  const modelAssets = workspace?.modelAssets || [];
+  const playtestFrames = workspace?.playtestFrames || [];
   const styleMeta = getStyleMeta(field(detail, 'styleIndex', 'style_index'));
   const progress = Math.max(0, Math.min(100, Number(field(detail, 'progress') ?? 0)));
 
@@ -553,10 +593,52 @@ export function SessionWorkspace({
           </div>
 
           <div className="studio-topbar-actions">
-            {canRetry && (
-              <Button variant="secondary" size="sm" disabled={busy} onClick={() => void runTaskAction('retry')}>
+            {workspace?.hasPlayableIndex && workspace.exportUrl && (
+              <Button asChild variant="primary" size="sm">
+                <a href={workspace.exportUrl} download title="导出剥离所有过程报告的纯净游戏包 (.zip)">
+                  <Download size={14} />
+                  导出干净包 (.zip)
+                </a>
+              </Button>
+            )}
+            {canRetry && workspace?.hasPlayableIndex && (
+              <>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => void runStageRerun('critic_only')}
+                  title="自动抓拍 4 帧 390×844 试玩截图，由主美/制作人视角挑刺精修后执行终审"
+                >
+                  <Camera size={14} />
+                  抓拍4帧精修
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => void runStageRerun('audit_only')}
+                  title="仅针对当前交付包执行构建与自动化合规审核修复"
+                >
+                  <Check size={14} />
+                  立即终审
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => void runStageRerun('develop_only')}
+                  title="保留已生成的 2D/3D 素材，重跑换装打磨 + 4帧评审 + 终审"
+                >
+                  <RotateCcw size={14} />
+                  保留素材重做换装
+                </Button>
+              </>
+            )}
+            {canRetry && !workspace?.hasPlayableIndex && (
+              <Button variant="secondary" size="sm" disabled={busy} onClick={() => void runStageRerun('full')}>
                 <RotateCcw size={14} />
-                重新执行
+                全流程重跑
               </Button>
             )}
             {canCancel && (
@@ -920,8 +1002,71 @@ export function SessionWorkspace({
               </div>
             </Card>
 
+            <Card className="spec-card">
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <h3>4 帧 390×844 真机试玩视觉走查</h3>
+                <Badge variant={playtestFrames.length >= 4 ? 'default' : 'secondary'}>
+                  {playtestFrames.length ? `${playtestFrames.length} 帧已抓拍` : '待 Stage 5 自动抓拍'}
+                </Badge>
+              </div>
+              {playtestFrames.length > 0 ? (
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
+                    gap: 10,
+                    marginTop: 8,
+                  }}
+                >
+                  {playtestFrames.map((frame) => (
+                    <a
+                      key={frame.id}
+                      href={frame.url}
+                      target="_blank"
+                      rel="noreferrer"
+                      style={{
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 6,
+                        padding: 8,
+                        borderRadius: 10,
+                        border: '1px solid var(--border)',
+                        background: 'var(--bg-subtle)',
+                        textDecoration: 'none',
+                        color: 'inherit',
+                      }}
+                      title={`点击查看高清原图：${frame.label}`}
+                    >
+                      <div
+                        style={{
+                          aspectRatio: '9 / 16',
+                          width: '100%',
+                          borderRadius: 6,
+                          overflow: 'hidden',
+                          background: '#0b1020',
+                        }}
+                      >
+                        <img
+                          src={frame.url}
+                          alt={frame.label}
+                          loading="lazy"
+                          style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+                        />
+                      </div>
+                      <strong style={{ fontSize: 12 }}>{frame.label}</strong>
+                      <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>{formatBytes(frame.size)}</span>
+                    </a>
+                  ))}
+                </div>
+              ) : (
+                <span style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
+                  流水线进入「⑤ 四帧截图主美评审」阶段（或点击上方「抓拍4帧精修」）时，无头浏览器会自动在 390×844 竖屏下运行游戏并抓拍「首页封面、开局3秒钩子、中段交互高潮、结算重开闭环」四张关键帧展示在此。
+                </span>
+              )}
+            </Card>
+
             <Card className="spec-card report-viewer">
-              <h3>构建与审核证据报告</h3>
+              <h3>灰盒博弈、主美挑刺与合规审核报告</h3>
               {reports.length > 0 ? (
                 <>
                   <div className="report-tabs">
@@ -986,7 +1131,7 @@ export function SessionWorkspace({
             onClick={() => setInspectorTab('assets')}
           >
             <ImageIcon size={14} />
-            素材 ({visualAssets.length})
+            素材 ({visualAssets.length + modelAssets.length})
           </button>
           <button
             type="button"
@@ -1063,8 +1208,29 @@ export function SessionWorkspace({
               </div>
             </>
           ) : inspectorTab === 'assets' ? (
-            visualAssets.length > 0 ? (
+            visualAssets.length > 0 || modelAssets.length > 0 ? (
               <>
+                {modelAssets.length > 0 && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 10 }}>
+                    <strong style={{ fontSize: 12, color: 'var(--text-secondary)' }}>3D GLB 模型资产 ({modelAssets.length})</strong>
+                    {modelAssets.map((m) => (
+                      <a
+                        key={m.path}
+                        href={m.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="workspace-file-row"
+                        title={`下载 ${m.path}`}
+                      >
+                        <span className="workspace-file-path" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                          <Box size={13} style={{ color: 'var(--accent)' }} />
+                          {m.path}
+                        </span>
+                        <span className="workspace-file-size">{formatBytes(m.size)}</span>
+                      </a>
+                    ))}
+                  </div>
+                )}
                 {selectedAsset && (
                   <div className="asset-spotlight">
                     <div className="checker-preview">
@@ -1162,8 +1328,12 @@ export function SessionWorkspace({
                   <dd>{Number(field(detail, 'repairAttempts', 'repair_attempts') ?? 0)} / 3</dd>
                 </div>
                 <div className="meta-kv-row">
-                  <dt>目录位置</dt>
-                  <dd>{workspace?.location === 'archived' ? '正式归档区' : workspace?.location === 'staging' ? '暂存生产区 (.staging)' : '未创建'}</dd>
+                  <dt>交付包目录名</dt>
+                  <dd className="mono-value">{gameSlug || '待规划生成'}</dd>
+                </div>
+                <div className="meta-kv-row">
+                  <dt>目录隔离架构</dt>
+                  <dd>{workspace?.isolatedPackage ? '双层隔离 (package/<Slug>/ 纯净包 + work/)' : workspace?.location === 'archived' ? '正式归档区' : workspace?.location === 'staging' ? '暂存生产区 (.staging)' : '未创建'}</dd>
                 </div>
                 <div className="meta-kv-row">
                   <dt>工作路径</dt>

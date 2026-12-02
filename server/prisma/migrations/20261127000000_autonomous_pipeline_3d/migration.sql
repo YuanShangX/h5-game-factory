@@ -1,0 +1,9 @@
+-- AlterTable
+ALTER TABLE "GameTask"
+  ADD COLUMN IF NOT EXISTS "ideaSource" TEXT NOT NULL DEFAULT 'csv',
+  ADD COLUMN IF NOT EXISTS "renderMode" TEXT NOT NULL DEFAULT 'auto',
+  ADD COLUMN IF NOT EXISTS "gameSlug" TEXT,
+  ADD COLUMN IF NOT EXISTS "packagePath" TEXT,
+  ADD COLUMN IF NOT EXISTS "rerunMode" TEXT;
+
+CREATE INDEX IF NOT EXISTS "GameTask_gameSlug_idx" ON "GameTask"("gameSlug");

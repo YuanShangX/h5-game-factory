@@ -1,0 +1,12 @@
+{
+  "name": "Chibi Runner Hero",
+  "tags": [
+    "hero",
+    "runner",
+    "humanoid",
+    "player",
+    "animated"
+  ],
+  "description": "Stylized Q-version runner character with Idle, Run, and Jump animations (height ~1.6m, origin at feet).",
+  "source": "seed"
+}

@@ -1,0 +1,218 @@
+{
+  "root": "/app/assets-library/3d",
+  "scannedAt": "2026-12-01T16:04:02.689Z",
+  "total": 8,
+  "byCategory": {
+    "characters": 2,
+    "creatures": 1,
+    "vehicles": 1,
+    "props": 3,
+    "environment": 1
+  },
+  "vendorBundleReady": true,
+  "items": [
+    {
+      "id": "armored-knight",
+      "name": "Armored Mini Knight",
+      "category": "characters",
+      "relativePath": "3d/characters/armored-knight.glb",
+      "fileSize": 9860,
+      "tags": [
+        "knight",
+        "warrior",
+        "rpg",
+        "action",
+        "hero",
+        "animated"
+      ],
+      "description": "Stylized armored knight with visor, shield, and Idle, Walk, Attack animations.",
+      "animations": [
+        "Idle",
+        "Walk",
+        "Attack"
+      ],
+      "rigged": false,
+      "meshCount": 6,
+      "materialCount": 6,
+      "vertexCount": 144,
+      "triangleCount": 72,
+      "source": "seed",
+      "updatedAt": "2026-11-26T16:54:49.398Z"
+    },
+    {
+      "id": "chibi-runner",
+      "name": "Chibi Runner Hero",
+      "category": "characters",
+      "relativePath": "3d/characters/chibi-runner.glb",
+      "fileSize": 11196,
+      "tags": [
+        "hero",
+        "runner",
+        "humanoid",
+        "player",
+        "animated"
+      ],
+      "description": "Stylized Q-version runner character with Idle, Run, and Jump animations (height ~1.6m, origin at feet).",
+      "animations": [
+        "Idle",
+        "Run",
+        "Jump"
+      ],
+      "rigged": false,
+      "meshCount": 6,
+      "materialCount": 6,
+      "vertexCount": 144,
+      "triangleCount": 72,
+      "source": "seed",
+      "updatedAt": "2026-11-26T16:54:49.396Z"
+    },
+    {
+      "id": "slime-hopper",
+      "name": "Bouncy Slime Creature",
+      "category": "creatures",
+      "relativePath": "3d/creatures/slime-hopper.glb",
+      "fileSize": 5260,
+      "tags": [
+        "enemy",
+        "monster",
+        "slime",
+        "cute",
+        "npc",
+        "animated"
+      ],
+      "description": "Cute translucent-look enemy slime with squash-and-stretch Idle and Hop animations.",
+      "animations": [
+        "Idle",
+        "Hop"
+      ],
+      "rigged": false,
+      "meshCount": 3,
+      "materialCount": 3,
+      "vertexCount": 72,
+      "triangleCount": 36,
+      "source": "seed",
+      "updatedAt": "2026-11-26T16:54:49.400Z"
+    },
+    {
+      "id": "modular-platform",
+      "name": "Modular Stage Platform",
+      "category": "environment",
+      "relativePath": "3d/environment/modular-platform.glb",
+      "fileSize": 2984,
+      "tags": [
+        "platform",
+        "tile",
+        "ground",
+        "track",
+        "stage"
+      ],
+      "description": "2x2 modular stylized stage platform with grass top and stone trim.",
+      "animations": [],
+      "rigged": false,
+      "meshCount": 2,
+      "materialCount": 2,
+      "vertexCount": 48,
+      "triangleCount": 24,
+      "source": "seed",
+      "updatedAt": "2026-11-26T16:54:49.410Z"
+    },
+    {
+      "id": "gold-coin",
+      "name": "Spinning Gold Coin",
+      "category": "props",
+      "relativePath": "3d/props/gold-coin.glb",
+      "fileSize": 3480,
+      "tags": [
+        "coin",
+        "collectible",
+        "reward",
+        "pickup",
+        "animated"
+      ],
+      "description": "Shiny golden pickup coin with continuous Spin animation.",
+      "animations": [
+        "Spin"
+      ],
+      "rigged": false,
+      "meshCount": 2,
+      "materialCount": 2,
+      "vertexCount": 48,
+      "triangleCount": 24,
+      "source": "seed",
+      "updatedAt": "2026-11-26T16:54:49.404Z"
+    },
+    {
+      "id": "hazard-barrier",
+      "name": "Hazard Roadblock",
+      "category": "props",
+      "relativePath": "3d/props/hazard-barrier.glb",
+      "fileSize": 4376,
+      "tags": [
+        "obstacle",
+        "hazard",
+        "barrier",
+        "trap"
+      ],
+      "description": "High-contrast warning roadblock obstacle for runner, puzzle, and action levels.",
+      "animations": [],
+      "rigged": false,
+      "meshCount": 3,
+      "materialCount": 3,
+      "vertexCount": 72,
+      "triangleCount": 36,
+      "source": "seed",
+      "updatedAt": "2026-11-26T16:54:49.409Z"
+    },
+    {
+      "id": "treasure-chest",
+      "name": "Treasure Chest",
+      "category": "props",
+      "relativePath": "3d/props/treasure-chest.glb",
+      "fileSize": 4812,
+      "tags": [
+        "chest",
+        "goal",
+        "loot",
+        "box",
+        "container",
+        "animated"
+      ],
+      "description": "Stylized wooden & gold-trimmed chest with Open animation.",
+      "animations": [
+        "Open"
+      ],
+      "rigged": false,
+      "meshCount": 3,
+      "materialCount": 3,
+      "vertexCount": 72,
+      "triangleCount": 36,
+      "source": "seed",
+      "updatedAt": "2026-11-26T16:54:49.407Z"
+    },
+    {
+      "id": "mini-kart",
+      "name": "Arcade Mini Kart",
+      "category": "vehicles",
+      "relativePath": "3d/vehicles/mini-kart.glb",
+      "fileSize": 8944,
+      "tags": [
+        "car",
+        "kart",
+        "vehicle",
+        "racing",
+        "delivery"
+      ],
+      "description": "Compact stylized arcade kart/truck with chassis, cabin, and four wheels.",
+      "animations": [
+        "Idle"
+      ],
+      "rigged": false,
+      "meshCount": 6,
+      "materialCount": 6,
+      "vertexCount": 144,
+      "triangleCount": 72,
+      "source": "seed",
+      "updatedAt": "2026-11-26T16:54:49.402Z"
+    }
+  ]
+}

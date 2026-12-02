@@ -1,0 +1,13 @@
+{
+  "name": "Armored Mini Knight",
+  "tags": [
+    "knight",
+    "warrior",
+    "rpg",
+    "action",
+    "hero",
+    "animated"
+  ],
+  "description": "Stylized armored knight with visor, shield, and Idle, Walk, Attack animations.",
+  "source": "seed"
+}

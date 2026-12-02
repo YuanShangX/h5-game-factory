@@ -1,4 +1,5 @@
 import {
+  Box,
   Cpu,
   Gamepad2,
   Lightbulb,
@@ -15,7 +16,7 @@ import { asText, field, object, Row } from '../api';
 import type { ThemeMode } from '../hooks/useTheme';
 import { Button, Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './primitives';
 
-export type ActiveDrawer = 'ideas' | 'logs' | 'settings' | null;
+export type ActiveDrawer = 'launch' | 'ideas' | 'models3d' | 'logs' | 'settings' | null;
 
 export function CommandHeader({
   batches,
@@ -151,21 +152,21 @@ export function CommandHeader({
           </>
         )}
 
-        {batchStatus === 'running' || batchStatus === 'in_progress' ? (
-          <Button variant="secondary" size="sm" onClick={onPause} disabled={busy}>
-            <Pause size={14} />
-            暂停队列
-          </Button>
-        ) : batchStatus === 'paused' ? (
+        {dashboard.workflowPaused === true || batchStatus === 'paused' ? (
           <Button variant="secondary" size="sm" onClick={onResume} disabled={busy}>
             <Play size={14} />
             恢复队列
+          </Button>
+        ) : batches.length > 0 ? (
+          <Button variant="secondary" size="sm" onClick={onPause} disabled={busy}>
+            <Pause size={14} />
+            暂停队列
           </Button>
         ) : null}
 
         <Button size="sm" onClick={onStartProduction} disabled={busy}>
           <Plus size={15} />
-          新建批次
+          新建投产
         </Button>
       </div>
 
@@ -214,6 +215,10 @@ export function CommandHeader({
         <Button variant="ghost" size="sm" className="nav-trigger" onClick={() => onOpenDrawer('ideas')}>
           <Lightbulb size={15} />
           创意库
+        </Button>
+        <Button variant="ghost" size="sm" className="nav-trigger" onClick={() => onOpenDrawer('models3d')}>
+          <Box size={15} />
+          3D 模型库
         </Button>
         <Button variant="ghost" size="sm" className="nav-trigger" onClick={() => onOpenDrawer('logs')}>
           <TerminalSquare size={15} />

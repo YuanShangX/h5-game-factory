@@ -94,13 +94,14 @@ describe("task workspace preview helpers", () => {
     await expect(resolveTaskPreviewFile(root, task, "escape-link/secret.txt")).rejects.toBeInstanceOf(InvalidBatchPathError);
   });
 
-  it("serves nested preview assets cleanly under Express 5 app.use mount", async () => {
+  it("serves nested preview assets inside .staging cleanly with dotfiles: deny", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "factory-express-"));
     tempDirs.push(root);
-    const gameDir = path.join(root, "Batch-001", "Game-001");
+    const gameDir = path.join(root, ".staging", "Batch-001", "slot-001", "package", "Demo-Game");
     await mkdir(path.join(gameDir, "js"), { recursive: true });
     await writeFile(path.join(gameDir, "index.html"), "<h1>Playable</h1>");
     await writeFile(path.join(gameDir, "js", "main.js"), "console.log('ready');");
+    await writeFile(path.join(gameDir, ".env"), "SECRET=1");
 
     const app = express();
     app.use("/api/tasks/:id/preview", async (req, res) => {
@@ -110,7 +111,9 @@ describe("task workspace preview helpers", () => {
       }
       const resolved = await resolveTaskPreviewFile(root, { id: req.params.id, gameNumber: 1, batch: { code: "Batch-001" } }, rawSubPath || "index.html");
       if (!resolved) return res.status(404).end();
-      res.sendFile(resolved.filePath);
+      res.sendFile(resolved.sendPath, { root: resolved.rootDir, dotfiles: "deny" }, (err) => {
+        if (err && !res.headersSent) res.status(404).end();
+      });
     });
 
     const server = app.listen(0);
@@ -127,6 +130,9 @@ describe("task workspace preview helpers", () => {
       const jsRes = await fetch(`http://127.0.0.1:${port}/api/tasks/t1/preview/js/main.js`);
       expect(jsRes.status).toBe(200);
       expect(await jsRes.text()).toContain("ready");
+
+      const dotfileRes = await fetch(`http://127.0.0.1:${port}/api/tasks/t1/preview/.env`);
+      expect(dotfileRes.status).toBe(404);
     } finally {
       server.close();
     }

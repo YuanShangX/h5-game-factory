@@ -1,0 +1,13 @@
+{
+  "name": "Bouncy Slime Creature",
+  "tags": [
+    "enemy",
+    "monster",
+    "slime",
+    "cute",
+    "npc",
+    "animated"
+  ],
+  "description": "Cute translucent-look enemy slime with squash-and-stretch Idle and Hop animations.",
+  "source": "seed"
+}

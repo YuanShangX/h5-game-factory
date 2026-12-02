@@ -103,10 +103,36 @@ describe("official Codex SDK execution", () => {
     expect((await codexSdkAdapter.execute(base)).error).toMatch(/without a completed turn/);
     stream([{ type: "thread.started", thread_id: session }, { type: "turn.failed", error: { message: "quota exhausted" } }]);
     expect((await codexSdkAdapter.execute(base))).toMatchObject({ completed: false, exitCode: 1, error: "quota exhausted" });
+    stream([{ type: "thread.started", thread_id: session }, { type: "error", message: "disconnected mid-stream" }]);
+    expect((await codexSdkAdapter.execute(base))).toMatchObject({ completed: false, exitCode: 1, error: "disconnected mid-stream" });
     stream(successfulItems());
     const result = await codexSdkAdapter.execute({ ...base, onSessionId: () => { throw new Error("session persistence unavailable"); } });
     expect(result.error).toMatch(/persistence unavailable/);
     expect(mocks.run.mock.lastCall?.[1].signal.aborted).toBe(true);
+  });
+
+  it("recovers cleanly when mid-turn Reconnecting notices are followed by turn.completed and isolates MCP servers when requested", async () => {
+    stream([
+      { type: "thread.started", thread_id: session },
+      { type: "error", message: "Codex is ignoring 2 unrecognized configuration settings" },
+      { type: "turn.started" },
+      { type: "error", message: "Reconnecting... 2/5 (Selected model is at capacity)" },
+      { type: "item.completed", item: { id: "item_ok", type: "agent_message", text: "Recovered and finished" } },
+      { type: "turn.completed", usage },
+    ]);
+    const result = await codexSdkAdapter.execute({
+      ...base,
+      isolateMcpServers: true,
+      imagePaths: ["D:/isolated/game-1/logs/frame1.png"],
+    });
+    expect(result).toMatchObject({ completed: true, exitCode: 0, sessionId: session, output: "Recovered and finished\n" });
+    expect(result.error).toBeUndefined();
+    expect(mocks.constructor).toHaveBeenCalledWith(expect.objectContaining({ config: { mcp_servers: {} } }));
+    expect(mocks.start).toHaveBeenCalledWith(expect.objectContaining({ webSearchMode: "disabled" }));
+    expect(mocks.run.mock.calls[0][0]).toEqual([
+      { type: "text", text: base.prompt },
+      { type: "local_image", path: "D:/isolated/game-1/logs/frame1.png" },
+    ]);
   });
 
   it("cancels through the official SDK AbortSignal", async () => {

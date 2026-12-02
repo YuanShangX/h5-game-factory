@@ -30,7 +30,12 @@ RUN apt-get update \
 COPY server ./server
 COPY web ./web
 COPY source ./source
-RUN npm run db:generate && npm run build
+COPY scripts ./scripts
+RUN ln -sf /usr/local/bin/node /usr/local/bin/node.exe \
+    && npm install --no-save --os=linux --cpu=x64 @img/sharp-linux-x64 @img/sharp-libvips-linux-x64 \
+    && node scripts/build-three-vendor.mjs \
+    && npm run db:generate \
+    && npm run build
 
 FROM base AS server
 ENV NODE_ENV=production

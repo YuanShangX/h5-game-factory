@@ -17,10 +17,12 @@ export type BridgeTask = {
   provider: string;
   workspaceRelative: string;
   prompt: string;
-  operation?: "plan" | "assets" | "develop" | "repair" | "chat";
+  operation?: "plan" | "greybox" | "greybox_fix" | "assets" | "develop" | "critic" | "repair" | "chat";
   sessionId?: string;
   model?: string;
   reasoningEffort?: string;
+  isolateMcpServers?: boolean;
+  imagePaths?: string[];
   timeoutMs: number;
 };
 export type BridgeCallbacks = {
@@ -49,6 +51,7 @@ export type BridgeHeartbeat = {
   sourceRoot: string;
   concurrency: number;
   providers: BridgeProviderStatus[];
+  blender?: { available: boolean; executable?: string; version?: string; reason?: string };
   runningTaskIds: string[];
 };
 export type CliInstallJob = { installId: string; provider: "codex-cli" | "claude-code" | "pi-cli" };

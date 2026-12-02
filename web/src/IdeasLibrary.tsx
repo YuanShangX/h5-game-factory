@@ -37,9 +37,15 @@ const stateLabel: Record<string, string> = { available: '可分配', reserved: '
 
 export function IdeasLibrary({
   embedded = false,
+  selectedIdeaIds = [],
+  onToggleIdeaId,
+  onLaunchSelected,
   onOpenTaskId,
 }: {
   embedded?: boolean;
+  selectedIdeaIds?: string[];
+  onToggleIdeaId?: (ideaId: string) => void;
+  onLaunchSelected?: () => void;
   onOpenTaskId?: (taskId: string) => void;
 } = {}) {
   const [data, setData] = useState<IdeaPage>();
@@ -152,6 +158,20 @@ export function IdeasLibrary({
         <Badge variant="secondary">{loading ? '读取中…' : `共 ${data?.total ?? 0} 条`}</Badge>
       </div>
 
+      {onToggleIdeaId && selectedIdeaIds.length > 0 && (
+        <Card className="settings-section" style={{ padding: '10px 14px', flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+          <span style={{ fontSize: 13 }}>
+            已勾选 <strong>{selectedIdeaIds.length}</strong> 条可分配创意（{selectedIdeaIds.slice(0, 8).map((id) => `#${id}`).join(', ')}
+            {selectedIdeaIds.length > 8 ? '…' : ''}）
+          </span>
+          {onLaunchSelected && (
+            <Button size="sm" onClick={onLaunchSelected}>
+              立即投产已选 ({selectedIdeaIds.length}) →
+            </Button>
+          )}
+        </Card>
+      )}
+
       <Card>
         {error ? (
           <CardContent>
@@ -166,6 +186,7 @@ export function IdeasLibrary({
             <Table>
               <TableHeader>
                 <TableRow>
+                  {onToggleIdeaId && <TableHead style={{ width: 46 }}>选择</TableHead>}
                   <TableHead style={{ width: 90 }}>序号</TableHead>
                   <TableHead>创意玩法描述（点击展开全文）</TableHead>
                   <TableHead style={{ width: 92 }}>源计数</TableHead>
@@ -176,8 +197,21 @@ export function IdeasLibrary({
               <TableBody>
                 {data.ideas.map((idea) => {
                   const taskId = asText(idea.reservation?.gameTaskId, '');
+                  const canPick = idea.state === 'available';
+                  const checked = selectedIdeaIds.includes(String(idea.id));
                   return (
                     <TableRow key={`${idea.id}-${idea.sourceRow}`}>
+                      {onToggleIdeaId && (
+                        <TableCell className="nowrap">
+                          <input
+                            type="checkbox"
+                            aria-label={`选择创意 #${idea.id}`}
+                            disabled={!canPick}
+                            checked={checked}
+                            onChange={() => onToggleIdeaId(String(idea.id))}
+                          />
+                        </TableCell>
+                      )}
                       <TableCell className="nowrap">
                         <span className="slot-number">#{idea.id}</span>
                       </TableCell>

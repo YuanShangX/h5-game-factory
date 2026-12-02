@@ -1,18 +1,45 @@
-import { runLocalProcess as runProcess } from "./process-runner.js";
-import { createHash, randomUUID } from "node:crypto";
-import { access, cp, mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
+import { access, cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { prisma } from "./db.js";
+import { executeOfficialPackageAudit } from "./audit-adapter.js";
+import {
+  formatPlannedAudioSummary,
+  generateAudioAssetsForPackage,
+  resolvePlannedAudioSpecs,
+  type PlannedAudioAsset,
+} from "./audio-synth.js";
+import { getBridgeStatus } from "./cli-bridge/client.js";
+import {
+  formatPlanned2dAssetsSummary,
+  formatPlanned3dAssetsSummary,
+  generateCliAssets,
+  normalizeAssetRequests,
+  prepare3dAssetsForPackage,
+  upsertAssetMapEntries,
+  type Planned3dAssets,
+} from "./cli-assets.js";
 import { config } from "./config.js";
-import { createRuntime, type AgentRuntime, type AgentTask, type AssetProvider } from "./runtime.js";
-import { addLog } from "./logging.js";
-import { generateCliAssets, normalizeAssetRequests } from "./cli-assets.js";
+import { prisma } from "./db.js";
 import { notifyDashboard } from "./events.js";
-import { enqueueBatchReviewIfReady, refreshBatchCounts } from "./production.js";
-import { canArchiveBatch, isDevelopmentComplete, nextReviewTask } from "./batch-supervisor-state.js";
+import { detectLocalBlender } from "./host-media.js";
+import { addLog } from "./logging.js";
+import { captureVisualCriticKeyframes, runUnifiedPlaytestAndVisualGate } from "./playtest-harness.js";
+import { runLocalProcess as runProcess } from "./process-runner.js";
+import { refreshBatchCounts } from "./production.js";
+import { resolveStylePreset } from "./prompts/factory-prompts.js";
+import { createRuntime, terminateAgentTask, type AgentRuntime, type AgentTask, type AssetProvider } from "./runtime.js";
+import {
+  finalizeDraftPackageToSlug,
+  findExistingPackageDir,
+  normalizeGameSlug,
+  resolveTaskPackageDir,
+  sanitizeDeliverablePackage,
+  scaffoldGameWorkspace,
+} from "./scaffold.js";
 
 export class TaskCancelledError extends Error {}
 export class WorkflowPausedError extends Error {}
+
+const supervisorLeaseMs = 90_000;
 
 type ClaimedTask = { taskId: string; workerNumber: number };
 
@@ -23,9 +50,24 @@ export async function claimTask(taskId: string): Promise<ClaimedTask | undefined
     const worker = await tx.worker.findFirst({ where: { status: "idle", number: { lte: config.maxConcurrency } }, orderBy: { number: "asc" } });
     if (!worker) return undefined;
     const now = new Date();
-    const workerResult = await tx.worker.updateMany({ where: { number: worker.number, status: "idle" }, data: { status: "running", currentTaskId: taskId, currentStage: "planning", startedAt: now } });
+    const workerResult = await tx.worker.updateMany({
+      where: { number: worker.number, status: "idle" },
+      data: { status: "running", currentTaskId: taskId, currentStage: "claiming", startedAt: now },
+    });
     if (workerResult.count !== 1) return undefined;
-    const taskResult = await tx.gameTask.updateMany({ where: { id: taskId, status: "QUEUED", developedAt: null, interactiveTurnId: null }, data: { status: "DEVELOPING", stage: "planning", workerNumber: worker.number, startedAt: now, heartbeatAt: now, leaseUntil: new Date(now.getTime() + supervisorLeaseMs), styleIndex: task.styleIndex ?? now.getSeconds() % 3, attempt: { increment: 1 } } });
+    const taskResult = await tx.gameTask.updateMany({
+      where: { id: taskId, status: "QUEUED", interactiveTurnId: null },
+      data: {
+        status: "DEVELOPING",
+        stage: "plan",
+        workerNumber: worker.number,
+        startedAt: task.startedAt ?? now,
+        heartbeatAt: now,
+        leaseUntil: new Date(now.getTime() + supervisorLeaseMs),
+        styleIndex: task.styleIndex ?? now.getSeconds() % 4,
+        attempt: { increment: 1 },
+      },
+    });
     if (taskResult.count !== 1) {
       await tx.worker.update({ where: { number: worker.number }, data: { status: "idle", currentTaskId: null, currentStage: null, startedAt: null } });
       return undefined;
@@ -34,334 +76,773 @@ export async function claimTask(taskId: string): Promise<ClaimedTask | undefined
   });
 }
 
+async function resolveActivePackageTarget(task: {
+  id: string;
+  gameNumber: number;
+  gameSlug: string | null;
+  packagePath: string | null;
+  workspacePath: string;
+}): Promise<{ packageDir: string; gameSlug: string; isIsolated: boolean }> {
+  const workspace = path.resolve(task.workspacePath);
+  if (task.packagePath && (await fileOrDirExists(task.packagePath))) {
+    const slug = task.gameSlug || path.basename(task.packagePath);
+    return { packageDir: path.resolve(task.packagePath), gameSlug: slug, isIsolated: true };
+  }
+  const found = await findExistingPackageDir(workspace, task.gameSlug);
+  if (found) {
+    return { packageDir: found.dir, gameSlug: found.slug, isIsolated: true };
+  }
+  if (await fileOrDirExists(path.join(workspace, "index.html"))) {
+    return { packageDir: workspace, gameSlug: task.gameSlug || path.basename(workspace), isIsolated: false };
+  }
+  const fallbackSlug = normalizeGameSlug(task.gameSlug, task.gameNumber);
+  return { packageDir: resolveTaskPackageDir(workspace, fallbackSlug), gameSlug: fallbackSlug, isIsolated: true };
+}
+
 export async function executeTask(taskId: string, runtime?: AgentRuntime) {
   const claimed = await claimTask(taskId);
   if (!claimed) return;
   const { workerNumber } = claimed;
-  const task = await prisma.gameTask.findUniqueOrThrow({ where: { id: taskId }, include: { batch: true } });
+  let task = await prisma.gameTask.findUniqueOrThrow({ where: { id: taskId }, include: { batch: true } });
   const workspace = path.resolve(task.workspacePath);
-  let currentSessionId: string | undefined;
+  const logsDir = path.join(workspace, "logs");
+  let currentSessionId = task.sessionId ?? undefined;
   let assetProvider: AssetProvider = "codex-imagegen";
-  const heartbeat = setInterval(() => { void heartbeatGameTask(taskId, workerNumber).catch((error) => console.error("task heartbeat failed", error)); }, 15_000);
-  heartbeat.unref();
-  try {
-    runtime ??= await createRuntime(task.sessionRuntime);
-    assetProvider = await getAssetProvider();
-    await addLog({ taskId, batchId: task.batchId, workerNumber, category: "worker", stage: "planning", message: `Worker ${workerNumber} 开始 ${task.batch.code}/Game-${String(task.gameNumber).padStart(3, "0")}` });
-    await checkControl(taskId);
-    await mkdir(path.join(workspace, "reports"), { recursive: true });
 
-    if (task.rebuildRequested) {
-      await validateGameRoot(workspace);
-      await stage(taskId, workerNumber, "BUILDING", "manual_rebuild", 65);
-      const build = await runBuild(workspace);
-      await writeFile(path.join(workspace, "reports", "manual-rebuild-report.md"), build.report);
-      if (!build.passed) throw new Error("手动会话后的构建失败，请查看 manual-rebuild-report.md 并继续修复。");
-      await checkControl(taskId);
-      await prisma.gameTask.updateMany({ where: { id: taskId, status: "BUILDING" }, data: { status: "READY_FOR_REVIEW", stage: "ready_for_batch_review", developedAt: new Date(), rebuildRequested: false, progress: 72, workerNumber: null, heartbeatAt: null, leaseUntil: null } });
-      return;
-    }
-
-    if (task.regenerateAssetId) {
-      const asset = await prisma.assetGeneration.findUniqueOrThrow({ where: { id: task.regenerateAssetId } });
-      if (asset.taskId !== taskId) throw new Error("Asset belongs to another game.");
-      await stage(taskId, workerNumber, "ASSET_GENERATION", "asset_regeneration", 25);
-      const assetTask = attachSessionPersistence(buildAgentTask(task, workspace, "assets", undefined, task.sessionRuntime === runtime.id ? task.sessionId ?? undefined : undefined, assetProvider), taskId, workspace, runtime.id);
-      const generated = await generateCliAssets(runtime, assetTask, normalizeAssetRequests([{ id: asset.assetId, prompt: asset.prompt }]));
-      currentSessionId = generated.result.sessionId;
-      await persistSessionId(taskId, workspace, currentSessionId, runtime.id);
-      await logAgent(taskId, task.batchId, workerNumber, "asset_regeneration", generated.result);
-      await checkControl(taskId);
-      await validateGameRoot(workspace);
-      await stage(taskId, workerNumber, "BUILDING", "build", 65);
-      const build = await runBuild(workspace);
-      await writeFile(path.join(workspace, "reports", "asset-regeneration-build.md"), build.report);
-      if (!build.passed) throw new Error("Asset regeneration build failed.");
-      await checkControl(taskId);
-      await prisma.gameTask.updateMany({ where: { id: taskId, status: "BUILDING" }, data: { status: "READY_FOR_REVIEW", stage: "ready_for_batch_review", developedAt: new Date(), progress: 72, regenerateAssetId: null, workerNumber: null, heartbeatAt: null, leaseUntil: null } });
-      return;
-    }
-
-    await stage(taskId, workerNumber, "DEVELOPING", "planning", 5);
-    const planTask = attachSessionPersistence(buildAgentTask(task, workspace, "plan", undefined, task.sessionRuntime === runtime.id ? task.sessionId ?? undefined : undefined, assetProvider), taskId, workspace, runtime.id);
-    currentSessionId = await runtime.createSession(planTask);
-    await prisma.gameTask.update({ where: { id: taskId }, data: { runtimeMode: runtime.id } });
-    const planResult = await runtime.executeTask(planTask, currentSessionId);
-    currentSessionId = planResult.sessionId;
-    if (!runtime.simulation && !currentSessionId) throw new Error("CLI did not emit a verified session ID");
-    if (currentSessionId) await persistSessionId(taskId, workspace, currentSessionId, runtime.id);
-    planTask.sessionId = currentSessionId;
-    await logAgent(task.id, task.batchId, workerNumber, "planning", planResult);
-    if (planResult.exitCode !== 0) throw new Error(`Agent planning failed (${planResult.exitCode}): ${tail(planResult.output)}`);
-    const plan = await readAgentPlan(workspace);
-    if (runtime.simulation) {
-      await markAttention(taskId, `模拟模式只记录规划，不生成游戏，也不能作为真实 AI 生产或审核通过证据。`);
-      return;
-    }
-
-    await checkControl(taskId);
-    await stage(taskId, workerNumber, "ASSET_GENERATION", "asset_generation", 20);
-    const requests = plan.assetRequests ?? plan.assets ?? [];
-    if (!Array.isArray(requests) || requests.length === 0) throw new Error("Planning stage must produce at least one ImageGen asset request.");
-    const assetTask = attachSessionPersistence(buildAgentTask(task, workspace, "assets", undefined, currentSessionId, assetProvider), taskId, workspace, runtime.id);
-    const generated = await generateCliAssets(runtime, assetTask, normalizeAssetRequests(requests));
-    currentSessionId = generated.result.sessionId;
-    await persistSessionId(taskId, workspace, currentSessionId, runtime.id);
-    await logAgent(task.id, task.batchId, workerNumber, "asset_generation", generated.result);
-    await addLog({ taskId, batchId: task.batchId, workerNumber, category: "imagegen", stage: "asset_generation", message: `${assetProvider} 素材生成完成，已验证 ${generated.assets.length} 个独立素材文件与生成记录。`, details: generated.assets.map(({ assetId, provider, status }) => ({ assetId, provider, status })) });
-
-    await checkControl(taskId);
-    await stage(taskId, workerNumber, "DEVELOPING", "development", 35);
-    const developTask = attachSessionPersistence(buildAgentTask(task, workspace, "develop", undefined, currentSessionId, assetProvider), taskId, workspace, runtime.id);
-    currentSessionId = await runtime.createSession(developTask);
-    const devResult = await runtime.executeTask(developTask, currentSessionId);
-    currentSessionId = devResult.sessionId;
-    if (currentSessionId) await persistSessionId(taskId, workspace, currentSessionId, runtime.id);
-    await logAgent(task.id, task.batchId, workerNumber, "development", devResult);
-    if (devResult.exitCode !== 0) throw new Error(`Agent development failed (${devResult.exitCode}): ${tail(devResult.output)}`);
-    await validateGameRoot(workspace);
-
-    await checkControl(taskId);
-    await stage(taskId, workerNumber, "BUILDING", "build", 65);
-    const build = await runBuild(workspace);
-    await writeFile(path.join(workspace, "reports", "build-report.md"), build.report, "utf8");
-    await addLog({ taskId, batchId: task.batchId, workerNumber, category: "build", stage: "build", level: build.passed ? "info" : "error", message: build.report.slice(-3000) });
-    if (!build.passed) throw new Error("Game build failed. See reports/build-report.md.");
-
-    await checkControl(taskId);
-    const ready = await prisma.gameTask.updateMany({
-      where: { id: taskId, status: "BUILDING", developedAt: null },
-      data: { status: "READY_FOR_REVIEW", stage: "ready_for_batch_review", progress: 72, developedAt: new Date(), workerNumber: null, heartbeatAt: null, leaseUntil: null },
-    });
-    if (ready.count !== 1) throw new Error("Game development did not reach the batch review checkpoint.");
-    await addLog({ taskId, batchId: task.batchId, workerNumber, category: "stage", stage: "ready_for_batch_review", message: "开发与构建完成；等待本批次全部游戏完成后统一审核。" });
-  } catch (error) {
-    const taskNow = await prisma.gameTask.findUnique({ where: { id: taskId } });
-    if (error instanceof WorkflowPausedError || taskNow?.status === "CANCELLED" || taskNow?.status === "PASSED" || taskNow?.status === "READY_FOR_REVIEW") return;
-    const message = error instanceof Error ? error.message : String(error);
-    const attemptsRemain = (taskNow?.attempt ?? 0) < 4;
-    const needsAttention = task.rebuildRequested || message.includes("Image generation is not enabled for this group") || (taskNow?.repairAttempts ?? 0) >= config.maxRepairs || !attemptsRemain;
-    await prisma.gameTask.updateMany({ where: { id: taskId, status: { notIn: ["CANCELLED", "PASSED"] } }, data: { status: needsAttention ? "NEEDS_ATTENTION" : "QUEUED", stage: needsAttention ? "failed" : "retry_wait", lastError: message, finishedAt: needsAttention ? new Date() : null, workerNumber: null } });
-    await addLog({ taskId, batchId: task.batchId, workerNumber, category: "error", stage: "failed", level: "error", message, details: { sessionId: currentSessionId } });
-    if (!needsAttention) throw error;
-  } finally {
-    clearInterval(heartbeat);
-    await prisma.worker.update({ where: { number: workerNumber }, data: { status: "idle", currentTaskId: null, currentStage: null, startedAt: null } }).catch(() => undefined);
-    await refreshBatchCounts(task.batchId).catch(() => undefined);
-    await enqueueBatchReviewIfReady(task.batchId).catch(() => undefined);
-    notifyDashboard();
-  }
-}
-
-const supervisorLeaseMs = 60_000;
-
-export async function executeBatchReview(batchId: string, owner = `review-${process.pid}-${randomUUID()}`, runtime?: AgentRuntime) {
-  const claimed = await claimBatchSupervisor(batchId, owner);
-  if (!claimed) return;
-  const { batch, workerNumber } = claimed;
-  let currentTaskId: string | undefined;
   const heartbeat = setInterval(() => {
-    const now = new Date();
-    void Promise.all([
-      prisma.batch.updateMany({
-        where: { id: batchId, supervisorOwner: owner, pipelineStage: { in: ["review", "archive"] } },
-        data: { supervisorHeartbeatAt: now, supervisorLeaseUntil: new Date(now.getTime() + supervisorLeaseMs) },
-      }),
-      currentTaskId ? heartbeatGameTask(currentTaskId, workerNumber) : Promise.resolve(),
-    ]).catch(() => undefined);
+    void heartbeatGameTask(taskId, workerNumber).catch((error) => console.error("task heartbeat failed", error));
   }, 15_000);
   heartbeat.unref();
 
   try {
-    await addLog({ batchId, category: "supervisor", stage: "review", message: `${batch.code} 全部 ${batch.targetCount} 款已开发并构建，批次统一审核开始。` });
-    while (true) {
-      await checkBatchSupervisorControl(batchId, workerNumber);
-      const tasks = await prisma.gameTask.findMany({ where: { batchId }, orderBy: { gameNumber: "asc" } });
-      if (tasks.length !== batch.targetCount || !isDevelopmentComplete(batch.targetCount, tasks)) {
-        await prisma.batch.updateMany({ where: { id: batchId, supervisorOwner: owner }, data: { supervisorStatus: "waiting", supervisorLastError: "批次游戏开发检查未满足；监督器将在后续协调周期重试。" } });
-        return;
-      }
-      const task = nextReviewTask(tasks);
-      if (!task) break;
-      currentTaskId = task.id;
-      await prisma.worker.update({ where: { number: workerNumber }, data: { status: "running", currentTaskId: task.id, currentStage: "audit", startedAt: new Date() } });
-      await prisma.gameTask.updateMany({ where: { id: task.id, status: { in: ["READY_FOR_REVIEW", "AUDITING", "REPAIRING"] } }, data: { status: "AUDITING", stage: "audit", workerNumber, progress: Math.max(task.progress, 75), heartbeatAt: new Date(), leaseUntil: new Date(Date.now() + supervisorLeaseMs) } });
-      const reviewResult = await reviewAndRepairTask(task, batch, workerNumber, runtime ?? await createRuntime(task.sessionRuntime));
-      await prisma.batch.updateMany({ where: { id: batchId, supervisorOwner: owner }, data: { reviewCursor: task.gameNumber, supervisorHeartbeatAt: new Date(), supervisorLeaseUntil: new Date(Date.now() + supervisorLeaseMs), supervisorLastError: reviewResult === "PASSED" ? null : `Game-${String(task.gameNumber).padStart(3, "0")} 需要人工处理` } });
-      await prisma.worker.update({ where: { number: workerNumber }, data: { status: "running", currentTaskId: null, currentStage: "batch_review" } });
-      currentTaskId = undefined;
-    }
+    runtime ??= await createRuntime(task.sessionRuntime);
+    assetProvider = await getAssetProvider();
+    const blenderAvail = await checkBlenderAvailable();
 
-    const latest = await prisma.gameTask.findMany({ where: { batchId }, orderBy: { gameNumber: "asc" } });
-    if (!canArchiveBatch(batch.targetCount, latest)) {
-      await prisma.batch.updateMany({ where: { id: batchId, supervisorOwner: owner }, data: { supervisorStatus: "needs_attention", supervisorLastError: "批次审核存在失败或未验证项；批次保持未完成状态。" } });
-      await addLog({ batchId, category: "supervisor", stage: "needs_attention", level: "warn", message: "批次统一审核未全部通过；未完成批次归档。" });
+    await Promise.all([
+      mkdir(path.join(workspace, "work"), { recursive: true }),
+      mkdir(logsDir, { recursive: true }),
+      mkdir(path.join(workspace, "reports", "sessions"), { recursive: true }),
+    ]);
+
+    await addLog({
+      taskId,
+      batchId: task.batchId,
+      workerNumber,
+      category: "worker",
+      stage: "start",
+      message: `Worker ${workerNumber} 启动极速双轮净室流水线 ${task.batch.code}/#${String(task.gameNumber).padStart(2, "0")}`,
+    });
+    await checkControl(taskId);
+
+    const effectiveRerun =
+      task.rerunMode === "audit_only" ||
+      task.rerunMode === "critic_only" ||
+      task.rerunMode === "develop_only" ||
+      task.rerunMode === "full"
+        ? task.rerunMode
+        : task.rebuildRequested
+          ? "audit_only"
+          : null;
+
+    // Fast Path A: Single-asset regeneration -> post-process -> visual critic -> compliance audit
+    if (task.regenerateAssetId) {
+      const asset = await prisma.assetGeneration.findUniqueOrThrow({ where: { id: task.regenerateAssetId } });
+      if (asset.taskId !== taskId) throw new Error("Asset belongs to another game.");
+      const target = await resolveActivePackageTarget(task);
+      await stage(taskId, workerNumber, "ASSET_GENERATION", "asset_regeneration", 40);
+      const assetTask = attachSessionPersistence(
+        buildAgentTask(task, workspace, "assets", {
+          gameSlug: target.gameSlug,
+          renderMode: (task.renderMode as "auto" | "2d" | "3d") || "2d",
+          sessionId: task.sessionRuntime === runtime.id ? task.sessionId ?? undefined : undefined,
+          assetProvider,
+        }),
+        taskId,
+        workspace,
+        runtime.id,
+      );
+      const generated = await generateCliAssets(
+        runtime,
+        assetTask,
+        normalizeAssetRequests([{ id: asset.assetId, prompt: asset.prompt }]),
+        target.packageDir,
+      );
+      if (generated.result.sessionId) {
+        currentSessionId = generated.result.sessionId;
+        await persistSessionId(taskId, workspace, currentSessionId, runtime.id);
+      }
+      await prisma.gameTask.update({ where: { id: taskId }, data: { regenerateAssetId: null } });
+      await checkControl(taskId);
+      await buildAndAuditSingleGame(taskId, task.batchId, task.batch.code, workerNumber, workspace, target.packageDir, target.gameSlug, runtime);
       return;
     }
-    await prisma.batch.updateMany({ where: { id: batchId, supervisorOwner: owner }, data: { pipelineStage: "archive", supervisorStatus: "running" } });
-    await archiveBatchGames(latest, batch.code, batchId);
-    await writeBatchFiles(batch.code, batchId, latest.at(-1)!.id);
-    const summaryExists = await access(path.join(config.productionRoot, batch.code, "batch-summary.md")).then(() => true, () => false);
-    if (!summaryExists) throw new Error("Batch review passed, but the batch archive boundary did not produce summary files.");
-    await prisma.batch.updateMany({ where: { id: batchId, supervisorOwner: owner }, data: { pipelineStage: "complete", supervisorStatus: "complete", supervisorLastError: null, completedAt: new Date() } });
-    await addLog({ batchId, category: "supervisor", stage: "complete", message: `${batch.code} 全部游戏通过统一审核并完成目录归档。` });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (currentTaskId) {
-      await prisma.gameTask.updateMany({ where: { id: currentTaskId, status: { in: ["AUDITING", "REPAIRING"] } }, data: { status: "READY_FOR_REVIEW", stage: "review_retry_wait", workerNumber: null, lastError: message } }).catch(() => undefined);
+
+    // Fast Path B: Compliance Audit Only
+    if (effectiveRerun === "audit_only") {
+      const target = await resolveActivePackageTarget(task);
+      if (await fileOrDirExists(path.join(target.packageDir, "index.html"))) {
+        await prisma.gameTask.update({ where: { id: taskId }, data: { rerunMode: null, rebuildRequested: false } });
+        await buildAndAuditSingleGame(taskId, task.batchId, task.batch.code, workerNumber, workspace, target.packageDir, target.gameSlug, runtime);
+        return;
+      }
+      await prisma.gameTask.update({ where: { id: taskId }, data: { rerunMode: null, rebuildRequested: false } });
     }
-    await prisma.batch.updateMany({ where: { id: batchId, supervisorOwner: owner }, data: { supervisorStatus: "waiting", supervisorLastError: message } });
-    await addLog({ batchId, taskId: currentTaskId, workerNumber, category: "supervisor", stage: "retry", level: "error", message });
-    throw error;
+
+    // Fast Path C: 4-Frame Screenshot Visual Critic + Compliance Audit
+    if (effectiveRerun === "critic_only") {
+      const target = await resolveActivePackageTarget(task);
+      if (await fileOrDirExists(path.join(target.packageDir, "index.html"))) {
+        await prisma.gameTask.update({ where: { id: taskId }, data: { rerunMode: null, rebuildRequested: false } });
+        currentSessionId = await runVisualPlaytestCriticStage({
+          task,
+          taskId,
+          workerNumber,
+          workspace,
+          packageDir: target.packageDir,
+          gameSlug: target.gameSlug,
+          runtime,
+          sessionId: currentSessionId,
+          assetProvider,
+        });
+        await checkControl(taskId);
+        await buildAndAuditSingleGame(taskId, task.batchId, task.batch.code, workerNumber, workspace, target.packageDir, target.gameSlug, runtime);
+        return;
+      }
+      await prisma.gameTask.update({ where: { id: taskId }, data: { rerunMode: null, rebuildRequested: false } });
+    }
+
+    let resolvedSlug = task.gameSlug || "";
+    let resolvedRenderMode: "2d" | "3d" =
+      task.renderMode === "3d"
+        ? "3d"
+        : task.renderMode === "2d"
+          ? "2d"
+          : resolveStylePreset(task.styleIndex ?? 0).defaultDimension;
+    let packageDir = "";
+    let preparedAssetsSummary = "";
+
+    const existingTarget = effectiveRerun === "develop_only" ? await resolveActivePackageTarget(task) : null;
+    if (existingTarget && (await fileOrDirExists(existingTarget.packageDir))) {
+      resolvedSlug = existingTarget.gameSlug;
+      packageDir = existingTarget.packageDir;
+      await prisma.gameTask.update({ where: { id: taskId }, data: { rerunMode: null, rebuildRequested: false } });
+      await addLog({
+        taskId,
+        batchId: task.batchId,
+        workerNumber,
+        category: "stage",
+        stage: "develop_rerun",
+        message: `保留已生成资产目录 package/${resolvedSlug}/，开启独立净室会话重新研发核心玩法并执行终审。`,
+      });
+
+      await checkControl(taskId);
+      await stage(taskId, workerNumber, "DEVELOPING", "develop", 58);
+      const developTask = attachSessionPersistence(
+        buildAgentTask(task, workspace, "develop", {
+          gameSlug: resolvedSlug,
+          renderMode: resolvedRenderMode,
+          preparedAssetsSummary,
+          sessionId: undefined,
+          assetProvider,
+        }),
+        taskId,
+        workspace,
+        runtime.id,
+      );
+      const devSessionInit = await runtime.createSession(developTask);
+      const devResult = await runtime.executeTask(developTask, devSessionInit);
+      if (devResult.sessionId) {
+        currentSessionId = devResult.sessionId;
+        await persistSessionId(taskId, workspace, currentSessionId, runtime.id);
+      }
+      await logAgent(task.id, task.batchId, workerNumber, "develop", devResult);
+      if (devResult.exitCode !== 0) throw new Error(`Core gameplay development failed (${devResult.exitCode}): ${tail(devResult.output)}`);
+      await sanitizeDeliverablePackage(packageDir, resolvedSlug);
+    } else {
+      // =========================================================
+      // STAGE 1 (Turn 1 · xhigh deep creativity): Master Design & Asset Blueprint
+      // =========================================================
+      await stage(taskId, workerNumber, "DEVELOPING", "plan", 15);
+      const planTask = attachSessionPersistence(
+        buildAgentTask(task, workspace, "plan", {
+          gameSlug: task.gameSlug || `Draft-${String(task.gameNumber).padStart(3, "0")}`,
+          renderMode: (task.renderMode as "auto" | "2d" | "3d") || "auto",
+          blenderAvailable: blenderAvail,
+          sessionId: undefined, // Fresh clean-room xhigh planning session
+          assetProvider,
+        }),
+        taskId,
+        workspace,
+        runtime.id,
+      );
+      const planSessionId = await runtime.createSession(planTask);
+      await prisma.gameTask.update({ where: { id: taskId }, data: { runtimeMode: runtime.id, rerunMode: null, rebuildRequested: false } });
+      const planRes = await runtime.executeTask(planTask, planSessionId);
+      currentSessionId = planRes.sessionId;
+      if (!runtime.simulation && !currentSessionId) throw new Error("SDK did not emit a verified session ID");
+      await logAgent(task.id, task.batchId, workerNumber, "plan", planRes);
+      if (planRes.exitCode !== 0) throw new Error(`Planning stage failed (${planRes.exitCode}): ${tail(planRes.output)}`);
+
+      const plan = await readAgentPlan(workspace);
+      if (runtime.simulation) {
+        await markAttention(taskId, workspace, "模拟模式仅记录规划，不生成真实游戏与审核通过证据。");
+        return;
+      }
+
+      resolvedSlug = await allocateUniqueSlugInBatch(task.batchId, taskId, normalizeGameSlug(plan.gameSlug, task.gameNumber));
+      if (task.renderMode === "2d" || task.renderMode === "3d") {
+        resolvedRenderMode = task.renderMode;
+      } else if (plan.renderMode === "3d" || plan.renderMode === "2d") {
+        resolvedRenderMode = plan.renderMode;
+      }
+
+      const rawRequests = plan.imageAssets ?? plan.assetRequests ?? plan.assets ?? [];
+      if (!Array.isArray(rawRequests) || rawRequests.length === 0) {
+        throw new Error("Planning stage must produce at least one bitmap request in imageAssets.");
+      }
+      const normalizedReqs = normalizeAssetRequests(rawRequests);
+      const plannedAudioSpecs = resolvePlannedAudioSpecs(plan.audioAssets);
+
+      const draftSlug = `Draft-${String(task.gameNumber).padStart(3, "0")}`;
+      await scaffoldGameWorkspace({
+        workspacePath: workspace,
+        gameSlug: resolvedSlug,
+        renderMode: resolvedRenderMode,
+        category: plan.category,
+        shortDescription: plan.shortDescription,
+        styleIndex: task.styleIndex ?? 0,
+      });
+      packageDir = await finalizeDraftPackageToSlug({
+        workspacePath: workspace,
+        draftSlug,
+        finalSlug: resolvedSlug,
+        renderMode: resolvedRenderMode,
+        category: plan.category,
+        shortDescription: plan.shortDescription,
+      });
+      await prisma.gameTask.update({
+        where: { id: taskId },
+        data: { gameSlug: resolvedSlug, renderMode: resolvedRenderMode, packagePath: packageDir },
+      });
+      task = await prisma.gameTask.findUniqueOrThrow({ where: { id: taskId }, include: { batch: true } });
+
+      // Pre-compute deterministic asset IDs & paths from `plan` so `develop` starts immediately at t=0!
+      preparedAssetsSummary = [
+        ...formatPlanned2dAssetsSummary(normalizedReqs),
+        ...(resolvedRenderMode === "3d" ? formatPlanned3dAssetsSummary(plan) : []),
+        ...formatPlannedAudioSummary(plannedAudioSpecs),
+      ].join("\n");
+
+      // =========================================================
+      // STAGE 2 (4-Way Concurrent Execution):
+      // [2D Art] + [3D Models] + [WAV SFX & BGM] || [Gameplay Coding (develop)]
+      // =========================================================
+      await checkControl(taskId);
+      await stage(taskId, workerNumber, "DEVELOPING", "parallel_production", 45);
+      await addLog({
+        taskId,
+        batchId: task.batchId,
+        workerNumber,
+        category: "stage",
+        stage: "parallel_production",
+        message: `策划蓝图就绪（${resolvedSlug}）：同时并发启动「核心玩法编写」+「2D美术生成」+「${resolvedRenderMode === "3d" ? "3D模型构建 + " : ""}WAV音效与BGM合成」！`,
+      });
+
+      const assetTask = buildAgentTask(task, workspace, "assets", {
+        gameSlug: resolvedSlug,
+        renderMode: resolvedRenderMode,
+        sessionId: undefined,
+        assetProvider,
+      });
+      const settingsRow = resolvedRenderMode === "3d" ? await prisma.setting.findUnique({ where: { key: "blenderPath" } }) : null;
+
+      const developTask = attachSessionPersistence(
+        buildAgentTask(task, workspace, "develop", {
+          gameSlug: resolvedSlug,
+          renderMode: resolvedRenderMode,
+          preparedAssetsSummary,
+          sessionId: undefined, // Clean-room gameplay coding session
+          assetProvider,
+        }),
+        taskId,
+        workspace,
+        runtime.id,
+      );
+      const devSessionInit = await runtime.createSession(developTask);
+
+      const [generated2d, prepared3d, generatedAudio, devResult] = await Promise.all([
+        generateCliAssets(runtime, assetTask, normalizedReqs, packageDir, { deferManifestWrite: true }),
+        resolvedRenderMode === "3d"
+          ? prepare3dAssetsForPackage({
+              taskId,
+              workspace,
+              packageDir,
+              gameSlug: resolvedSlug,
+              plan,
+              blenderPath: typeof settingsRow?.value === "string" ? settingsRow.value : config.blenderPath,
+              deferManifestWrite: true,
+            })
+          : Promise.resolve({ summaryLines: [] as string[], mapEntries: [], count: 0 }),
+        generateAudioAssetsForPackage({
+          packageDir,
+          styleIndex: task.styleIndex ?? 0,
+          bgmBpm: plan.bgmBpm,
+          audioAssets: plan.audioAssets,
+        }),
+        runtime.executeTask(developTask, devSessionInit),
+      ]);
+
+      if (devResult.sessionId) {
+        currentSessionId = devResult.sessionId;
+        await persistSessionId(taskId, workspace, currentSessionId, runtime.id);
+      }
+      await Promise.all([
+        logAgent(task.id, task.batchId, workerNumber, "asset_generation", generated2d.result),
+        logAgent(task.id, task.batchId, workerNumber, "develop", devResult),
+      ]);
+      if (devResult.exitCode !== 0) {
+        throw new Error(`Core gameplay development failed (${devResult.exitCode}): ${tail(devResult.output)}`);
+      }
+
+      // Atomic Join: Merge 2D + 3D + Audio manifests and sync js/platform-data.js with Agent's game_config.json!
+      await upsertAssetMapEntries(packageDir, [
+        ...generated2d.assetMapAdditions,
+        ...prepared3d.mapEntries,
+        ...generatedAudio.mapEntries,
+      ]);
+      await sanitizeDeliverablePackage(packageDir, resolvedSlug);
+
+      await addLog({
+        taskId,
+        batchId: task.batchId,
+        workerNumber,
+        category: "imagegen",
+        stage: "parallel_production",
+        message: `并发管线汇合完成（package/${resolvedSlug}/）：代码 + 2D图片 ${generated2d.assets.length} 张 + 音频 ${generatedAudio.count} 轨${resolvedRenderMode === "3d" ? ` + 3D模型 ${prepared3d.count} 个` : ""} 已原子合并同步！`,
+      });
+    }
+
+    // =========================================================
+    // STAGE 3 (0 LLM turns when passing!): Unified Playtest + 4-Frame Telemetry + Official Audit
+    // =========================================================
+    await checkControl(taskId);
+    await buildAndAuditSingleGame(taskId, task.batchId, task.batch.code, workerNumber, workspace, packageDir, resolvedSlug, runtime);
+  } catch (error) {
+    terminateAgentTask(taskId);
+    terminateAgentTask(`${taskId}-imagegen`);
+    const taskNow = await prisma.gameTask.findUnique({ where: { id: taskId } });
+    if (error instanceof WorkflowPausedError || taskNow?.status === "CANCELLED" || taskNow?.status === "PASSED") return;
+    const message = error instanceof Error ? error.message : String(error);
+    const attemptsRemain = (taskNow?.attempt ?? 0) < 3;
+    const nonRetriable =
+      message.includes("HTTP 403") ||
+      message.includes("缺少 API Key") ||
+      message.includes("Image generation is not enabled") ||
+      (taskNow?.repairAttempts ?? 0) >= config.maxRepairs ||
+      !attemptsRemain;
+    await prisma.gameTask.updateMany({
+      where: { id: taskId, status: { notIn: ["CANCELLED", "PASSED"] } },
+      data: {
+        status: nonRetriable ? "NEEDS_ATTENTION" : "QUEUED",
+        stage: nonRetriable ? "failed" : "retry_wait",
+        lastError: message,
+        finishedAt: nonRetriable ? new Date() : null,
+        workerNumber: null,
+      },
+    });
+    await addLog({ taskId, batchId: task.batchId, workerNumber, category: "error", stage: "failed", level: "error", message, details: { sessionId: currentSessionId } });
+    if (!nonRetriable) throw error;
   } finally {
     clearInterval(heartbeat);
     await prisma.worker.update({ where: { number: workerNumber }, data: { status: "idle", currentTaskId: null, currentStage: null, startedAt: null } }).catch(() => undefined);
-    await prisma.batch.updateMany({ where: { id: batchId, supervisorOwner: owner }, data: { supervisorOwner: null, supervisorLeaseUntil: null } }).catch(() => undefined);
-    await refreshBatchCounts(batchId).catch(() => undefined);
+    await finalizeBatchIfAllPassed(task.batchId).catch((err) => console.error("batch finalize check failed", err));
+    await refreshBatchCounts(task.batchId).catch(() => undefined);
     notifyDashboard();
   }
 }
 
-async function claimBatchSupervisor(batchId: string, owner: string) {
-  return prisma.$transaction(async (tx) => {
-    const batch = await tx.batch.findUnique({ where: { id: batchId }, include: { tasks: { select: { gameNumber: true, status: true, developedAt: true } } } });
-    if (!batch || ["complete", "development"].includes(batch.pipelineStage) && !isDevelopmentComplete(batch.targetCount, batch.tasks)) return undefined;
-    if (!isDevelopmentComplete(batch.targetCount, batch.tasks)) return undefined;
-    const now = new Date();
-    const lease = await tx.batch.updateMany({
-      where: {
-        id: batchId,
-        pipelineStage: { in: ["development", "review", "archive"] },
-        supervisorStatus: { not: "complete" },
-        OR: [{ supervisorLeaseUntil: null }, { supervisorLeaseUntil: { lt: now } }, { supervisorOwner: owner }],
-      },
-      data: {
-        pipelineStage: "review",
-        supervisorStatus: "running",
-        supervisorOwner: owner,
-        supervisorHeartbeatAt: now,
-        supervisorLeaseUntil: new Date(now.getTime() + supervisorLeaseMs),
-        supervisorAttempt: { increment: 1 },
-        supervisorLastError: null,
-      },
-    });
-    if (lease.count !== 1) return undefined;
-    const worker = await tx.worker.findFirst({ where: { status: "idle" }, orderBy: { number: "asc" } });
-    if (!worker) {
-      await tx.batch.update({ where: { id: batchId }, data: { supervisorStatus: "waiting", supervisorOwner: null, supervisorLeaseUntil: null } });
-      return undefined;
-    }
-    const occupied = await tx.worker.updateMany({ where: { number: worker.number, status: "idle" }, data: { status: "running", currentTaskId: null, currentStage: "batch_review", startedAt: now } });
-    if (occupied.count !== 1) {
-      await tx.batch.update({ where: { id: batchId }, data: { supervisorStatus: "waiting", supervisorOwner: null, supervisorLeaseUntil: null } });
-      return undefined;
-    }
-    return { batch, workerNumber: worker.number };
+async function runVisualPlaytestCriticStage(opts: {
+  task: { id: string; batchId: string; ideaId: string; ideaDescription: string; styleIndex: number | null; gameSlug?: string | null; renderMode?: string };
+  taskId: string;
+  workerNumber: number;
+  workspace: string;
+  packageDir: string;
+  gameSlug: string;
+  runtime: AgentRuntime;
+  sessionId?: string;
+  assetProvider: AssetProvider;
+}): Promise<string | undefined> {
+  await stage(opts.taskId, opts.workerNumber, "AUDITING", "visual_critic", 76);
+  const capture = await captureVisualCriticKeyframes(opts.packageDir, opts.workspace);
+
+  await addLog({
+    taskId: opts.taskId,
+    batchId: opts.task.batchId,
+    workerNumber: opts.workerNumber,
+    category: "critic",
+    stage: "visual_critic",
+    level: capture.hardVisualFailures.length ? "warn" : "info",
+    message: capture.available
+      ? `已自动抓拍 ${capture.frames.length} 张 390×844 实机试玩关键帧，正在执行制作人/主美多模态体验评审与精修。`
+      : "无头浏览器暂不可用，跳过截图抓拍并继续代码评审。",
   });
+  notifyDashboard();
+
+  const criticTask = attachSessionPersistence(
+    buildAgentTask(opts.task, opts.workspace, "critic", {
+      gameSlug: opts.gameSlug,
+      renderMode: opts.task.renderMode === "3d" ? "3d" : "2d",
+      criticTelemetry: capture.telemetrySummary,
+      imagePaths: capture.frames.map((f) => f.absPath),
+      sessionId: undefined, // Clean multimodal critic turn without 10M token history
+      assetProvider: opts.assetProvider,
+    }),
+    opts.taskId,
+    opts.workspace,
+    opts.runtime.id,
+  );
+  const nextSession = await opts.runtime.createSession(criticTask);
+  const criticRes = await opts.runtime.executeTask(criticTask, nextSession);
+  const resolvedSession = criticRes.sessionId || opts.sessionId;
+  if (resolvedSession) {
+    await persistSessionId(opts.taskId, opts.workspace, resolvedSession, opts.runtime.id);
+  }
+  await logAgent(opts.taskId, opts.task.batchId, opts.workerNumber, "visual_critic", criticRes);
+  await sanitizeDeliverablePackage(opts.packageDir, opts.gameSlug);
+  return resolvedSession;
 }
 
-async function reviewAndRepairTask(task: Awaited<ReturnType<typeof prisma.gameTask.findMany>>[number], batch: { id: string; code: string }, workerNumber: number, runtime: AgentRuntime): Promise<"PASSED" | "NEEDS_ATTENTION"> {
-  let current = await prisma.gameTask.findUniqueOrThrow({ where: { id: task.id } });
-  const stagingDirectory = path.resolve(current.workspacePath);
-  const archiveDirectory = path.join(config.productionRoot, batch.code, `Game-${String(current.gameNumber).padStart(3, "0")}`);
-  const workspaceExists = await access(stagingDirectory).then(() => true, () => false);
-  const archiveExists = await access(archiveDirectory).then(() => true, () => false);
-  if (current.reviewStatus === "PASS" && archiveExists && !workspaceExists) {
-    await markReviewPassed(current.id);
-    return "PASSED";
-  }
-  const workspace = workspaceExists ? stagingDirectory : archiveDirectory;
-  if (!await access(workspace).then(() => true, () => false)) throw new Error(`Review workspace is missing for ${current.id}`);
+async function buildAndAuditSingleGame(
+  taskId: string,
+  batchId: string,
+  batchCode: string,
+  workerNumber: number,
+  workspaceRoot: string,
+  packageDir: string,
+  gameSlug: string,
+  runtime: AgentRuntime,
+) {
+  await stage(taskId, workerNumber, "BUILDING", "build", 82);
+  const build = await runBuild(workspaceRoot, packageDir);
+  await mkdir(path.join(workspaceRoot, "logs"), { recursive: true });
+  await writeFile(path.join(workspaceRoot, "logs", "build-report.md"), build.report, "utf8");
+  if (!build.passed) throw new Error(`Game build failed: ${build.report.slice(-2000)}`);
 
-  let audit = await runAudit(workspace, current.id);
-  await checkBatchSupervisorControl(batch.id, workerNumber);
-  const repairLimit = Number((await prisma.setting.findUnique({ where: { key: "maxRepairAttempts" } }))?.value ?? config.maxRepairs);
-  while (audit.status === "FAIL" && current.repairAttempts < repairLimit) {
-    await checkBatchSupervisorControl(batch.id, workerNumber);
-    const nextRepairCount = current.repairAttempts + 1;
-    await stage(current.id, workerNumber, "REPAIRING", "repair", Math.min(94, 80 + nextRepairCount * 4), { repairAttempts: nextRepairCount });
-    const repairTask = attachSessionPersistence(buildAgentTask(current, workspace, "repair", audit.report, current.sessionRuntime === runtime.id ? current.sessionId ?? undefined : undefined, await getAssetProvider()), current.id, workspace, runtime.id);
+  await sanitizeDeliverablePackage(packageDir, gameSlug);
+  await validateDeliverableRoot(packageDir);
+
+  await prisma.gameTask.update({
+    where: { id: taskId },
+    data: { developedAt: new Date(), packagePath: packageDir, gameSlug, progress: 86 },
+  });
+
+  await checkControl(taskId);
+  let current = await prisma.gameTask.findUniqueOrThrow({ where: { id: taskId } });
+  let [playtest, audit] = await Promise.all([
+    runUnifiedPlaytestAndVisualGate(packageDir, workspaceRoot),
+    runAudit(workspaceRoot, packageDir, taskId, 0),
+  ]);
+
+  const configuredRepairLimit = Number((await prisma.setting.findUnique({ where: { key: "maxRepairAttempts" } }))?.value ?? config.maxRepairs);
+  const repairLimit = Math.max(0, Math.min(configuredRepairLimit, 2));
+
+  while ((audit.status === "FAIL" || (!playtest.passed && playtest.available)) && current.repairAttempts < repairLimit) {
+    await checkControl(taskId);
+    const nextRepair = current.repairAttempts + 1;
+    await stage(taskId, workerNumber, "REPAIRING", "repair", Math.min(97, 90 + nextRepair * 3), { repairAttempts: nextRepair });
+
+    const combinedFailureContext = [
+      !playtest.passed && playtest.available ? playtest.reportMarkdown : "",
+      audit.status === "FAIL" ? audit.report : "",
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+
+    const repairTask = attachSessionPersistence(
+      buildAgentTask(current, workspaceRoot, "repair", {
+        gameSlug,
+        renderMode: current.renderMode === "3d" ? "3d" : "2d",
+        failureContext: combinedFailureContext,
+        imagePaths: !playtest.passed && playtest.frames.length > 0 ? playtest.frames.map((f) => f.absPath) : undefined,
+        sessionId: undefined, // Fresh surgical repair session with zero stale history bloat
+        assetProvider: await getAssetProvider(),
+      }),
+      current.id,
+      workspaceRoot,
+      runtime.id,
+    );
     const sessionId = await runtime.createSession(repairTask);
-    const result = await runtime.executeTask(repairTask, sessionId);
-    if (result.sessionId) await persistSessionId(current.id, workspace, result.sessionId, runtime.id);
-    await logAgent(current.id, batch.id, workerNumber, "repair", result);
-    if (result.exitCode !== 0) throw new Error(`Agent repair failed: ${tail(result.output)}`);
-    const build = await runBuild(workspace);
-    await writeFile(path.join(workspace, "reports", `repair-build-${nextRepairCount}.md`), build.report, "utf8");
-    if (!build.passed) throw new Error(`Repair build failed: ${build.report.slice(-2000)}`);
-    await checkBatchSupervisorControl(batch.id, workerNumber);
-    current = await prisma.gameTask.findUniqueOrThrow({ where: { id: current.id } });
-    audit = await runAudit(workspace, current.id, nextRepairCount);
-    await checkBatchSupervisorControl(batch.id, workerNumber);
-  }
-  if (audit.status !== "PASS") {
-    const reason = audit.status === "FAIL" ? `自动修复达到上限 ${repairLimit} 次或审核仍有失败。` : "审核证据不足，不能标记通过。";
-    await markReviewAttention(current.id, reason, audit.status, audit.report);
-    await addLog({ taskId: current.id, batchId: batch.id, workerNumber, category: "review", stage: "needs_attention", level: "warn", message: reason });
-    return "NEEDS_ATTENTION";
-  }
+    const repairRes = await runtime.executeTask(repairTask, sessionId);
+    if (repairRes.sessionId) await persistSessionId(current.id, workspaceRoot, repairRes.sessionId, runtime.id);
+    await logAgent(current.id, batchId, workerNumber, "repair", repairRes);
+    if (repairRes.exitCode !== 0) throw new Error(`Agent repair failed: ${tail(repairRes.output)}`);
 
-  await checkBatchSupervisorControl(batch.id, workerNumber);
-  const live = await prisma.gameTask.findUniqueOrThrow({ where: { id: current.id } });
-  if (live.status === "CANCELLED") throw new TaskCancelledError();
-  await writeFile(path.join(workspace, "review-report.md"), audit.report, "utf8");
-  await markReviewPassed(current.id);
-  await addLog({ taskId: current.id, batchId: batch.id, workerNumber, category: "review", stage: "passed", message: `${batch.code}/Game-${String(current.gameNumber).padStart(3, "0")} 已通过批次统一审核，等待整批审核完成后归档。` });
-  return "PASSED";
-}
+    const rebuild = await runBuild(workspaceRoot, packageDir);
+    await writeFile(path.join(workspaceRoot, "logs", `repair-build-${nextRepair}.md`), rebuild.report, "utf8");
+    if (!rebuild.passed) throw new Error(`Repair build failed: ${rebuild.report.slice(-2000)}`);
 
-async function markReviewPassed(taskId: string) {
-  const result = await prisma.gameTask.updateMany({
-    where: { id: taskId, status: { not: "CANCELLED" } },
-    data: { status: "PASSED", stage: "review_passed_waiting_batch", progress: 98, reviewStatus: "PASS", finishedAt: new Date(), workerNumber: null },
-  });
-  if (result.count !== 1) throw new TaskCancelledError();
-}
-
-async function archiveBatchGames(tasks: Awaited<ReturnType<typeof prisma.gameTask.findMany>>, batchCode: string, batchId: string) {
-  for (const task of tasks) {
-    if (task.status !== "PASSED" || task.reviewStatus !== "PASS") throw new Error(`Refusing to archive a non-passing task: ${task.id}`);
-    const stagingDirectory = path.resolve(task.workspacePath);
-    const finalDirectory = path.join(config.productionRoot, batchCode, `Game-${String(task.gameNumber).padStart(3, "0")}`);
-    const inStaging = await access(stagingDirectory).then(() => true, () => false);
-    const inFinal = await access(finalDirectory).then(() => true, () => false);
-    if (inStaging && inFinal && stagingDirectory !== path.resolve(finalDirectory)) throw new Error(`Both staging and final game directories exist: ${finalDirectory}`);
-    if (inStaging && stagingDirectory !== path.resolve(finalDirectory)) {
-      await mkdir(path.dirname(finalDirectory), { recursive: true });
-      await rename(stagingDirectory, finalDirectory);
-    } else if (!inFinal) {
-      throw new Error(`No reviewed game directory remains for ${task.id}`);
-    }
-    await prisma.gameTask.updateMany({ where: { id: task.id, status: "PASSED", reviewStatus: "PASS" }, data: { workspacePath: finalDirectory, artifactPath: finalDirectory, progress: 100, stage: "passed" } });
-    await addLog({ taskId: task.id, batchId, category: "archive", stage: "passed", message: `${batchCode}/Game-${String(task.gameNumber).padStart(3, "0")} 已在整批审核通过后归档。` });
-  }
-}
-
-async function markReviewAttention(taskId: string, message: string, status: "FAIL" | "UNVERIFIED", details: string) {
-  const task = await prisma.gameTask.findUniqueOrThrow({ where: { id: taskId } });
-  const report = ["# Manual attention required", "", message, "", details].join("\n");
-  const reportPath = path.join(task.workspacePath, "review-report.md");
-  await mkdir(path.dirname(reportPath), { recursive: true });
-  await writeFile(reportPath, report, "utf8");
-  await prisma.gameTask.update({ where: { id: taskId }, data: { status: "NEEDS_ATTENTION", stage: "review_needs_attention", progress: 100, reviewStatus: status, lastError: message, finishedAt: new Date(), workerNumber: null } });
-}
-
-async function checkBatchSupervisorControl(batchId: string, workerNumber: number) {
-  while (true) {
-    const [control, batch] = await Promise.all([
-      prisma.workflowControl.findUnique({ where: { id: 1 } }),
-      prisma.batch.findUnique({ where: { id: batchId }, select: { supervisorOwner: true } }),
+    await sanitizeDeliverablePackage(packageDir, gameSlug);
+    await validateDeliverableRoot(packageDir);
+    await checkControl(taskId);
+    current = await prisma.gameTask.findUniqueOrThrow({ where: { id: taskId } });
+    [playtest, audit] = await Promise.all([
+      runUnifiedPlaytestAndVisualGate(packageDir, workspaceRoot),
+      runAudit(workspaceRoot, packageDir, taskId, nextRepair),
     ]);
-    if (!batch?.supervisorOwner) throw new Error("Batch supervisor lease was lost.");
-    if (!control?.paused) {
-      await prisma.batch.updateMany({ where: { id: batchId, supervisorStatus: "paused" }, data: { supervisorStatus: "running" } });
-      await prisma.worker.updateMany({ where: { number: workerNumber, status: "paused" }, data: { status: "running" } });
-      return;
-    }
-    await prisma.batch.updateMany({ where: { id: batchId, supervisorOwner: batch.supervisorOwner }, data: { supervisorStatus: "paused" } });
-    await prisma.worker.updateMany({ where: { number: workerNumber }, data: { status: "paused" } });
-    await new Promise((resolve) => setTimeout(resolve, 1500));
   }
+
+  if (audit.status !== "PASS" || (!playtest.passed && playtest.available)) {
+    const combinedReport = [!playtest.passed ? playtest.reportMarkdown : "", audit.report].filter(Boolean).join("\n\n");
+    const reason =
+      audit.status === "UNVERIFIED"
+        ? "审核运行证据不完整（UNVERIFIED），需检查运行环境后复审。"
+        : `自动修复已达上限（${repairLimit} 次），仍有质检/终审项未通过；可在 Studio 查看报告微调或重跑。`;
+    await markReviewAttention(taskId, workspaceRoot, reason, audit.status === "UNVERIFIED" ? "UNVERIFIED" : "FAIL", combinedReport);
+    await addLog({ taskId, batchId, workerNumber, category: "review", stage: "needs_attention", level: "warn", message: reason });
+    return;
+  }
+
+  await checkControl(taskId);
+
+  const passedUpdate = await prisma.gameTask.updateMany({
+    where: { id: taskId, status: { not: "CANCELLED" } },
+    data: {
+      status: "PASSED",
+      stage: "passed",
+      progress: 100,
+      reviewStatus: "PASS",
+      packagePath: packageDir,
+      gameSlug,
+      lastError: null,
+      finishedAt: new Date(),
+      workerNumber: null,
+      heartbeatAt: null,
+      leaseUntil: null,
+    },
+  });
+  if (passedUpdate.count !== 1) throw new TaskCancelledError();
+  await addLog({
+    taskId,
+    batchId,
+    workerNumber,
+    category: "review",
+    stage: "passed",
+    message: `${batchCode}/${gameSlug} 极速双轮研发、4 帧实机试玩遥测与全套合规终审一次通过，即刻可玩可导出！`,
+  });
+}
+
+export async function executeBatchReview(batchId: string) {
+  await finalizeBatchIfAllPassed(batchId);
+}
+
+async function finalizeBatchIfAllPassed(batchId: string) {
+  const batch = await prisma.batch.findUnique({ where: { id: batchId }, include: { tasks: { orderBy: { gameNumber: "asc" } } } });
+  if (!batch || batch.tasks.length < batch.targetCount) return;
+  if (batch.tasks.some((t) => t.status !== "PASSED")) return;
+
+  const batchOutDir = path.join(config.productionRoot, batch.code);
+  await mkdir(batchOutDir, { recursive: true });
+
+  for (const task of batch.tasks) {
+    const target = await resolveActivePackageTarget(task);
+    const destDir = path.join(batchOutDir, target.gameSlug);
+    if (path.resolve(target.packageDir) !== path.resolve(destDir)) {
+      const destExists = await fileOrDirExists(destDir);
+      if (!destExists && (await fileOrDirExists(target.packageDir))) {
+        await cp(target.packageDir, destDir, { recursive: true });
+      }
+    }
+    if (await fileOrDirExists(destDir)) {
+      await prisma.gameTask.update({
+        where: { id: task.id },
+        data: { artifactPath: destDir },
+      });
+    }
+  }
+
+  await writeBatchSummaryFiles(batch.code, batch.id, batch.tasks);
+}
+
+async function writeBatchSummaryFiles(
+  batchCode: string,
+  batchId: string,
+  tasks: Array<{ id: string; gameNumber: number; gameSlug: string | null; ideaId: string; ideaDescription: string; reviewStatus: string | null; runtimeMode: string | null; repairAttempts: number }>,
+) {
+  const batchDir = path.join(config.productionRoot, batchCode);
+  const rows = [["game_number", "game_slug", "idea_id", "idea_description", "review_status"]];
+  for (const task of tasks) {
+    const slug = task.gameSlug || `Game-${String(task.gameNumber).padStart(3, "0")}`;
+    rows.push([String(task.gameNumber), slug, task.ideaId, task.ideaDescription, task.reviewStatus ?? "PASS"]);
+  }
+  const csv = rows.map((row) => row.map((cell) => `"${cell.replaceAll('"', '""')}"`).join(",")).join("\r\n") + "\r\n";
+  const generatedAssets = await prisma.assetGeneration.count({
+    where: { taskId: { in: tasks.map((task) => task.id) }, status: "generated" },
+  });
+  const runtimeModes = [...new Set(tasks.map((task) => task.runtimeMode || "unknown"))].join(", ");
+  const repairs = tasks.reduce((total, task) => total + task.repairAttempts, 0);
+  const summary = [
+    `# ${batchCode} Production Summary`,
+    "",
+    `- Total games: ${tasks.length}`,
+    `- Review-approved: ${tasks.filter((t) => t.reviewStatus === "PASS").length}`,
+    `- Agent runtime(s): ${runtimeModes}`,
+    `- Validated generated image assets: ${generatedAssets}`,
+    `- Automatic repair attempts: ${repairs}`,
+    `- Completed at: ${new Date().toISOString()}`,
+    "",
+  ].join("\n");
+  await writeFile(path.join(batchDir, "games-index.csv"), csv, "utf8");
+  await writeFile(path.join(batchDir, "batch-summary.md"), summary, "utf8");
+  await addLog({ batchId, category: "archive", stage: "complete", message: `${batchCode} 全部游戏已归档至 batches/${batchCode}/。` });
+}
+
+async function allocateUniqueSlugInBatch(batchId: string, taskId: string, candidateSlug: string): Promise<string> {
+  const siblings = await prisma.gameTask.findMany({
+    where: { batchId, id: { not: taskId } },
+    select: { gameSlug: true },
+  });
+  const used = new Set(siblings.map((s) => (s.gameSlug || "").toLowerCase()).filter(Boolean));
+  if (!used.has(candidateSlug.toLowerCase())) return candidateSlug;
+  let suffix = 2;
+  while (used.has(`${candidateSlug}-${suffix}`.toLowerCase())) suffix += 1;
+  return `${candidateSlug}-${suffix}`;
+}
+
+async function checkBlenderAvailable(): Promise<boolean> {
+  if (config.agentExecutionMode === "host-bridge") {
+    const status = await getBridgeStatus();
+    if (status.host?.blender?.available) return true;
+    return Boolean(config.blenderPath);
+  }
+  const local = await detectLocalBlender(config.blenderPath);
+  return local.available;
+}
+
+async function validateDeliverableRoot(packageDir: string) {
+  const required = ["index.html", "manifest.json", "icon.png", "asset_map.json", "game_config.json", "cover/poster.jpg"];
+  for (const relative of required) {
+    await access(path.join(packageDir, relative)).catch(() => {
+      throw new Error(`Missing required deliverable game file in ${path.basename(packageDir)}/: ${relative}`);
+    });
+  }
+}
+
+async function runBuild(workspaceRoot: string, packageDir: string) {
+  const workBuildPkg = path.join(workspaceRoot, "work", "build-src", "package.json");
+  const inPkgJson = path.join(packageDir, "package.json");
+
+  if (await fileOrDirExists(workBuildPkg)) {
+    const buildSrc = path.dirname(workBuildPkg);
+    const install = await runProcess("npm", ["ci", "--ignore-scripts", "--no-audit", "--no-fund"], buildSrc, 5 * 60_000);
+    if (install.code !== 0) return { passed: false, report: `npm ci failed in work/build-src\n${install.output}` };
+    const build = await runProcess("npm", ["run", "build", "--if-present"], buildSrc, 5 * 60_000);
+    return { passed: build.code === 0, report: `npm run build (work/build-src) exit=${build.code}\n${build.output}` };
+  }
+
+  if (await fileOrDirExists(inPkgJson)) {
+    const install = await runProcess("npm", ["ci", "--ignore-scripts", "--no-audit", "--no-fund"], packageDir, 5 * 60_000);
+    if (install.code !== 0) {
+      await rm(path.join(packageDir, "node_modules"), { recursive: true, force: true }).catch(() => undefined);
+      return { passed: false, report: `npm ci failed\n${install.output}` };
+    }
+    const build = await runProcess("npm", ["run", "build", "--if-present"], packageDir, 5 * 60_000);
+    await rm(path.join(packageDir, "node_modules"), { recursive: true, force: true }).catch(() => undefined);
+    return { passed: build.code === 0, report: `npm run build exit=${build.code}\n${build.output}` };
+  }
+
+  return { passed: true, report: "Clean static HTML5/Canvas/Three.js package: no npm build compilation required.\n" };
+}
+
+async function runAudit(
+  workspaceRoot: string,
+  packageDir: string,
+  taskId: string,
+  attempt = 0,
+): Promise<{ status: "PASS" | "FAIL" | "UNVERIFIED"; passed: boolean; evidenceComplete: boolean; report: string }> {
+  const taskRow = await prisma.gameTask.findUniqueOrThrow({ where: { id: taskId } });
+  if (taskRow.workerNumber) {
+    await stage(taskId, taskRow.workerNumber, "AUDITING", "audit", Math.min(96, 88 + attempt * 3));
+  }
+  const updatedSeq = await prisma.gameTask.update({
+    where: { id: taskId },
+    data: { auditAttempts: { increment: 1 } },
+    select: { auditAttempts: true },
+  });
+  const auditSequence = updatedSeq.auditAttempts;
+
+  const logsDir = path.join(workspaceRoot, "logs");
+  await mkdir(logsDir, { recursive: true });
+  const attemptReportPath = path.join(logsDir, `audit-attempt-${auditSequence}.md`);
+  const latestReportPath = path.join(logsDir, "review-report.md");
+
+  const skillRoot = path.join(config.skillsRoot, "h5-mobile-game-production");
+  const auditRoot = path.join(config.logRoot, "evidence", taskId, `attempt-${auditSequence}`);
+  await mkdir(auditRoot, { recursive: true });
+
+  const python = process.env.PYTHON_BIN || (process.platform === "win32" ? "python" : "python3");
+  const packageScript = path.join(skillRoot, "scripts", "audit_h5_package.py");
+  const syntaxScript = path.join(skillRoot, "scripts", "js_syntax_check.py");
+  const auditWorkflow = path.join(config.skillsRoot, "h5-package-audit-workflow");
+
+  const [staticScan, syntax, officialAudit] = await Promise.all([
+    runProcess(python, [packageScript, packageDir, "--report", path.join(auditRoot, "package-audit.md")], skillRoot, 120_000),
+    runProcess(python, [syntaxScript, packageDir], skillRoot, 120_000),
+    runOfficialPackageAudit(packageDir, auditWorkflow, auditRoot),
+  ]);
+
+  const hardFailure = staticScan.code === 1 || syntax.code === 1 || officialAudit.status === "FAIL";
+  const evidenceComplete = staticScan.code === 0 && syntax.code === 0 && officialAudit.status === "PASS";
+  const status = hardFailure ? "FAIL" : evidenceComplete ? "PASS" : "UNVERIFIED";
+
+  const report = [
+    `# Package Audit Attempt #${auditSequence} — ${path.basename(packageDir)}`,
+    "",
+    `**Result: ${status}**`,
+    "",
+    `- Static structure & API compliance (\`audit_h5_package.py\`): **${label(staticScan.code)}**`,
+    `- JavaScript syntax check (\`js_syntax_check.py\`): **${label(syntax.code)}**`,
+    `- Official PS1 package + UTF-8 + Playwright \`file://\` browser runtime: **${officialAudit.status}**`,
+    "",
+    "## Detailed Diagnostic Output",
+    "",
+    "```text",
+    `[STATIC PACKAGE SCAN]\n${staticScan.output.slice(-3500)}\n\n[JS SYNTAX]\n${syntax.output.slice(-1500)}\n\n[OFFICIAL PS1 + FILE:// RUNTIME AUDIT]\n${
+      officialAudit.summary ? JSON.stringify(officialAudit.summary, null, 2).slice(-6000) : officialAudit.error
+    }`,
+    "```",
+  ].join("\n");
+
+  await writeFile(attemptReportPath, report, "utf8");
+  await writeFile(latestReportPath, report, "utf8");
+  await prisma.gameTask.update({ where: { id: taskId }, data: { reviewStatus: status } });
+  await addLog({
+    taskId,
+    batchId: taskRow.batchId,
+    workerNumber: taskRow.workerNumber,
+    category: "audit",
+    stage: "audit",
+    level: status === "PASS" ? "info" : status === "UNVERIFIED" ? "warn" : "error",
+    message: `合规终审第 ${auditSequence} 轮结果：${status}（目标包：${path.basename(packageDir)}/）`,
+  });
+  return { status, passed: status === "PASS", evidenceComplete, report };
+}
+
+async function runOfficialPackageAudit(
+  packageDir: string,
+  auditWorkflow: string,
+  auditRoot: string,
+): Promise<{ status: "PASS" | "FAIL" | "UNVERIFIED"; summary?: Record<string, unknown>; error?: string }> {
+  return executeOfficialPackageAudit({
+    packageDir,
+    auditWorkflow,
+    auditRoot,
+    projectRoot: config.projectRoot,
+  });
+}
+
+function label(code: number) {
+  return code === 0 ? "PASS" : code === 2 || code === 127 ? "UNAVAILABLE" : "FAIL";
 }
 
 async function heartbeatGameTask(taskId: string, workerNumber: number) {
@@ -384,7 +865,22 @@ async function checkControl(taskId: string) {
     if (task?.status === "CANCELLED") throw new TaskCancelledError();
     if (!control?.paused) {
       if (task?.status === "PAUSED") {
-        const statuses: Record<string, string> = { planning: "DEVELOPING", development: "DEVELOPING", asset_generation: "ASSET_GENERATION", build: "BUILDING", audit: "AUDITING", repair: "REPAIRING" };
+        const statuses: Record<string, string> = {
+          greybox: "DEVELOPING",
+          playability_gate: "DEVELOPING",
+          greybox_fix: "DEVELOPING",
+          planning: "DEVELOPING",
+          plan: "DEVELOPING",
+          parallel_production: "DEVELOPING",
+          development: "DEVELOPING",
+          develop: "DEVELOPING",
+          visual_polish: "DEVELOPING",
+          asset_generation: "ASSET_GENERATION",
+          build: "BUILDING",
+          visual_critic: "AUDITING",
+          audit: "AUDITING",
+          repair: "REPAIRING",
+        };
         const status = statuses[task.stage ?? ""] ?? "DEVELOPING";
         await prisma.gameTask.updateMany({ where: { id: taskId, status: "PAUSED" }, data: { status: status as never } });
         await prisma.worker.updateMany({ where: { currentTaskId: taskId }, data: { status: "running" } });
@@ -398,16 +894,58 @@ async function checkControl(taskId: string) {
   }
 }
 
-async function stage(taskId: string, workerNumber: number, status: "DEVELOPING" | "ASSET_GENERATION" | "BUILDING" | "AUDITING" | "REPAIRING", stageName: string, progress: number, extra: Record<string, unknown> = {}) {
-  const updated = await prisma.gameTask.updateMany({ where: { id: taskId, status: { not: "CANCELLED" } }, data: { status, stage: stageName, progress, ...extra } });
+async function stage(
+  taskId: string,
+  workerNumber: number,
+  status: "DEVELOPING" | "ASSET_GENERATION" | "BUILDING" | "AUDITING" | "REPAIRING",
+  stageName: string,
+  progress: number,
+  extra: Record<string, unknown> = {},
+) {
+  const updated = await prisma.gameTask.updateMany({
+    where: { id: taskId, status: { not: "CANCELLED" } },
+    data: { status, stage: stageName, progress, ...extra },
+  });
   if (updated.count !== 1) throw new TaskCancelledError();
   await prisma.worker.update({ where: { number: workerNumber }, data: { currentStage: stageName, status: "running" } });
   const task = await prisma.gameTask.findUnique({ where: { id: taskId }, select: { batchId: true } });
   await addLog({ taskId, batchId: task?.batchId, workerNumber, category: "stage", stage: stageName, message: `进入阶段 ${stageName}（${progress}%）。` });
+  notifyDashboard();
 }
 
-function buildAgentTask(task: { id: string; ideaId: string; ideaDescription: string; styleIndex: number | null }, workspace: string, stageName: AgentTask["stage"], failureContext?: string, sessionId?: string, assetProvider?: AssetProvider): AgentTask {
-  return { taskId: task.id, ideaId: task.ideaId, idea: task.ideaDescription, styleIndex: task.styleIndex ?? 0, workspace, stage: stageName, assetProvider, failureContext, sessionId };
+function buildAgentTask(
+  task: { id: string; ideaId: string; ideaDescription: string; styleIndex: number | null; gameSlug?: string | null; renderMode?: string },
+  workspace: string,
+  stageName: AgentTask["stage"],
+  opts: {
+    gameSlug?: string;
+    renderMode?: "auto" | "2d" | "3d";
+    blenderAvailable?: boolean;
+    preparedAssetsSummary?: string;
+    criticTelemetry?: string;
+    failureContext?: string;
+    imagePaths?: string[];
+    sessionId?: string;
+    assetProvider?: AssetProvider;
+  } = {},
+): AgentTask {
+  return {
+    taskId: task.id,
+    ideaId: task.ideaId,
+    idea: task.ideaDescription,
+    styleIndex: task.styleIndex ?? 0,
+    workspace,
+    gameSlug: opts.gameSlug ?? task.gameSlug ?? undefined,
+    renderMode: opts.renderMode ?? (task.renderMode === "3d" || task.renderMode === "2d" ? task.renderMode : "auto"),
+    blenderAvailable: opts.blenderAvailable,
+    preparedAssetsSummary: opts.preparedAssetsSummary,
+    criticTelemetry: opts.criticTelemetry,
+    stage: stageName,
+    assetProvider: opts.assetProvider,
+    imagePaths: opts.imagePaths,
+    failureContext: opts.failureContext,
+    sessionId: opts.sessionId,
+  };
 }
 
 async function getAssetProvider(): Promise<AssetProvider> {
@@ -421,164 +959,81 @@ function attachSessionPersistence(agentTask: AgentTask, taskId: string, workspac
   agentTask.onSessionId = (sessionId) => persistSessionId(taskId, workspace, sessionId, runtimeId);
   let lastLogAt = 0;
   agentTask.onEvent = async (event) => {
-    // Full events are persisted to reports/sessions; DB activity is sampled for the dashboard.
     if (Date.now() - lastLogAt < 1000 && event.type !== "session" && event.type !== "status") return;
     lastLogAt = Date.now();
     const task = await prisma.gameTask.findUniqueOrThrow({ where: { id: taskId }, select: { batchId: true, workerNumber: true } });
-    await addLog({ taskId, batchId: task.batchId, workerNumber: task.workerNumber, category: "agent", stage: agentTask.stage, message: event.text.slice(-4000), level: event.type === "stderr" ? "warn" : "info", details: { runtime: runtimeId, eventType: event.type } });
+    await addLog({
+      taskId,
+      batchId: task.batchId,
+      workerNumber: task.workerNumber,
+      category: "agent",
+      stage: agentTask.stage,
+      message: event.text.slice(-4000),
+      level: event.type === "stderr" ? "warn" : "info",
+      details: { runtime: runtimeId, eventType: event.type },
+    });
   };
   return agentTask;
 }
 
 async function persistSessionId(taskId: string, workspace: string, sessionId: string, runtime: string) {
   await prisma.gameTask.update({ where: { id: taskId }, data: { sessionId, sessionRuntime: runtime, runtimeMode: runtime } });
-  await mkdir(path.join(workspace, "reports"), { recursive: true });
-  await writeFile(path.join(workspace, "reports", "agent-session.json"), JSON.stringify({ sessionId, persistedAt: new Date().toISOString(), runtime, workspace, environment: "local-inherited" }, null, 2), "utf8");
+  await mkdir(path.join(workspace, "work"), { recursive: true });
+  await writeFile(
+    path.join(workspace, "work", "agent-session.json"),
+    JSON.stringify({ sessionId, persistedAt: new Date().toISOString(), runtime, workspace }, null, 2),
+    "utf8",
+  );
 }
 
-async function readAgentPlan(workspace: string): Promise<{ assetRequests?: Array<{ id?: string; prompt?: string }>; assets?: Array<{ id?: string; prompt?: string }> }> {
-  const candidates = ["reports/agent-plan.json", "asset-request.json", "reports/asset-request.json"];
+type ParsedAgentPlan = Planned3dAssets & {
+  gameSlug?: string;
+  shortDescription?: string;
+  category?: string;
+  renderMode?: "2d" | "3d";
+  bgmBpm?: number;
+  hookSummary?: string;
+  twistMechanic?: string;
+  imageAssets?: Array<{ id?: string; role?: string; prompt?: string }>;
+  audioAssets?: PlannedAudioAsset[];
+  assetRequests?: Array<{ id?: string; role?: string; prompt?: string }>;
+  assets?: Array<{ id?: string; role?: string; prompt?: string }>;
+};
+
+async function readAgentPlan(workspace: string): Promise<ParsedAgentPlan> {
+  const candidates = ["work/agent-plan.json", "reports/agent-plan.json", "asset-request.json", "reports/asset-request.json"];
   for (const rel of candidates) {
     try {
       const value = JSON.parse(await readFile(path.join(workspace, rel), "utf8"));
-      return Array.isArray(value) ? { assetRequests: value } : value;
-    } catch { /* Try the next canonical location. */ }
+      return Array.isArray(value) ? { assetRequests: value } : (value as ParsedAgentPlan);
+    } catch {
+      /* Try next candidate */
+    }
   }
-  throw new Error("Planning stage did not produce valid agent-plan.json or asset-request.json");
+  throw new Error("Greybox/Planning stage did not produce valid work/agent-plan.json");
 }
 
-async function validateGameRoot(workspace: string) {
-  for (const relative of ["index.html", "manifest.json", "icon.png", "asset_map.json", "game_config.json", "game-config.json", "cover/poster.jpg"]) {
-    await access(path.join(workspace, relative)).catch(() => { throw new Error(`Missing required game file: ${relative}`); });
-  }
+async function markReviewAttention(taskId: string, workspaceRoot: string, message: string, status: "FAIL" | "UNVERIFIED", details: string) {
+  const report = ["# Manual Attention Required", "", message, "", details].join("\n");
+  const logsDir = path.join(workspaceRoot, "logs");
+  await mkdir(logsDir, { recursive: true });
+  await writeFile(path.join(logsDir, "review-report.md"), report, "utf8");
+  await prisma.gameTask.update({
+    where: { id: taskId },
+    data: { status: "NEEDS_ATTENTION", stage: "review_needs_attention", progress: 100, reviewStatus: status, lastError: message, finishedAt: new Date(), workerNumber: null },
+  });
 }
 
-async function runBuild(workspace: string) {
-  const packageJson = await readFile(path.join(workspace, "package.json"), "utf8").then((value) => JSON.parse(value)).catch(() => undefined);
-  if (!packageJson) return { passed: true, report: "No package.json supplied. Static HTML package build: no compilation step required.\n" };
-  const install = await runProcess("npm", ["ci", "--ignore-scripts", "--no-audit", "--no-fund"], workspace, 5 * 60_000);
-  if (install.code !== 0) return { passed: false, report: `npm ci failed\n${install.output}` };
-  const build = await runProcess("npm", ["run", "build", "--if-present"], workspace, 5 * 60_000);
-  return { passed: build.code === 0, report: `npm run build exit=${build.code}\n${build.output}` };
-}
-
-async function runAudit(workspace: string, taskId: string, attempt = 0): Promise<{ status: "PASS" | "FAIL" | "UNVERIFIED"; passed: boolean; evidenceComplete: boolean; report: string }> {
-  await stage(taskId, (await prisma.gameTask.findUniqueOrThrow({ where: { id: taskId } })).workerNumber!, "AUDITING", "audit", 75 + attempt);
-  let auditSequence = (await prisma.gameTask.update({ where: { id: taskId }, data: { auditAttempts: { increment: 1 } }, select: { auditAttempts: true } })).auditAttempts;
-  let attemptReportPath = path.join(workspace, "reports", `audit-attempt-${auditSequence}.md`);
-  while (await access(attemptReportPath).then(() => true, () => false)) {
-    auditSequence = (await prisma.gameTask.update({ where: { id: taskId }, data: { auditAttempts: { increment: 1 } }, select: { auditAttempts: true } })).auditAttempts;
-    attemptReportPath = path.join(workspace, "reports", `audit-attempt-${auditSequence}.md`);
-  }
-  const skillRoot = path.join(config.skillsRoot, "h5-mobile-game-production");
-  const auditRoot = path.join(config.logRoot, "evidence", taskId, `attempt-${auditSequence}`);
-  await mkdir(auditRoot, { recursive: true });
-  const python = process.env.PYTHON_BIN || (process.platform === "win32" ? "python" : "python3");
-  const packageScript = path.join(skillRoot, "scripts", "audit_h5_package.py");
-  const syntaxScript = path.join(skillRoot, "scripts", "js_syntax_check.py");
-  const auditWorkflow = path.join(config.skillsRoot, "h5-package-audit-workflow");
-  const harnessScript = path.join(auditWorkflow, "scripts", "harness", "run-harness.mjs");
-  const gateScript = path.join(auditWorkflow, "scripts", "harness", "gate.mjs");
-  const staticScan = await runProcess(python, [packageScript, workspace, "--report", path.join(auditRoot, "package-audit.md")], skillRoot, 120_000);
-  const syntax = await runProcess(python, [syntaxScript, workspace], skillRoot, 120_000);
-  const gameList = path.basename(workspace);
-  const officialAudit = await runOfficialPackageAudit(workspace, auditWorkflow, auditRoot);
-  const harnessOutput = path.join(auditRoot, "harness");
-  const harnessRun = await runProcess(process.execPath, [harnessScript, "--root", workspace, "--marker", gameList, "--out", harnessOutput], auditWorkflow, 10 * 60_000);
-  const harnessVerdict = await runProcess(process.execPath, [gateScript, path.join(harnessOutput, "harness-verdict.json")], auditWorkflow, 120_000);
-  let harnessStatus = "unavailable";
-  try {
-    const parsed = JSON.parse(harnessVerdict.output);
-    harnessStatus = String(parsed.verdict ?? parsed.status ?? "unavailable").toUpperCase();
-  } catch { /* Keep the evidence gap explicit if the gate emitted no JSON. */ }
-  const hardFailure = staticScan.code === 1 || syntax.code === 1 || officialAudit.status === "FAIL" || harnessRun.code === 1 || harnessVerdict.code === 1 || harnessStatus === "FAIL";
-  const evidenceComplete = staticScan.code === 0 && syntax.code === 0 && officialAudit.status === "PASS" && harnessRun.code === 0 && harnessVerdict.code === 0 && harnessStatus === "PASS";
-  const status = hardFailure ? "FAIL" : evidenceComplete ? "PASS" : "UNVERIFIED";
-  const report = [
-    `# Package audit attempt ${auditSequence}`,
-    "",
-    `Result: ${status}`,
-    "",
-    `- Development skill package scan: ${label(staticScan.code)}\n- JavaScript syntax: ${label(syntax.code)}\n- Official package audit workflow: ${officialAudit.status}\n- Harness run: ${label(harnessRun.code)}\n- Harness gate: ${label(harnessVerdict.code)} (${harnessStatus})`,
-    "",
-    "A PASS requires formal package-audit Skill evidence, the development Skill checks, and a passing gameplay Harness. Missing tool or browser evidence remains UNVERIFIED.",
-    "",
-    `External evidence: ${auditRoot}`,
-    "",
-    "## Evidence output",
-    "",
-    "```text",
-    `DEVELOPMENT-SKILL-STATIC\n${staticScan.output.slice(-4000)}\nSYNTAX\n${syntax.output.slice(-2000)}\nOFFICIAL-AUDIT\n${officialAudit.summary ? JSON.stringify(officialAudit.summary, null, 2).slice(-8000) : officialAudit.error}\nHARNESS\n${harnessRun.output.slice(-4000)}\nGATE\n${harnessVerdict.output.slice(-4000)}`,
-    "```",
-  ].join("\n");
-  await writeFile(attemptReportPath, report, "utf8");
-  await writeFile(path.join(workspace, "review-report.md"), report, "utf8");
-  await prisma.gameTask.update({ where: { id: taskId }, data: { reviewStatus: status } });
-  await addLog({ taskId, category: "audit", stage: "audit", level: status === "PASS" ? "info" : status === "UNVERIFIED" ? "warn" : "error", message: report });
-  return { status, passed: status === "PASS", evidenceComplete, report };
-}
-
-async function runOfficialPackageAudit(workspace: string, auditWorkflow: string, auditRoot: string): Promise<{ status: "PASS" | "FAIL" | "UNVERIFIED"; summary?: Record<string, unknown>; error?: string }> {
-  const sourceScripts = path.join(auditWorkflow, "scripts");
-  const sourceEntry = path.join(sourceScripts, "Invoke-H5PackageAudit.ps1");
-  const runnerWorkflow = path.join(auditRoot, "runtime-adapter", "h5-package-audit-workflow");
-  const runnerScripts = path.join(runnerWorkflow, "scripts");
-  const runnerEntry = path.join(runnerScripts, "Invoke-H5PackageAudit.ps1");
-  const outputRoot = path.join(auditRoot, "official-results");
-  await mkdir(path.dirname(runnerScripts), { recursive: true });
-  await cp(sourceScripts, runnerScripts, { recursive: true });
-
-  const source = await readFile(sourceEntry, "utf8");
-  const originalHash = createHash("sha256").update(source).digest("hex");
-  const incompatibleCount = "($officialFound | Where-Object { $_ -like '*creator-packaging-report*' }).Count";
-  const compatibleCount = "@($officialFound | Where-Object { $_ -like '*creator-packaging-report*' }).Count";
-  let compatibilityPatchApplied = false;
-  let adapted = source;
-  if (source.includes(incompatibleCount)) {
-    adapted = source.replace(incompatibleCount, compatibleCount);
-    compatibilityPatchApplied = true;
-  } else if (!source.includes(compatibleCount)) {
-    return { status: "UNVERIFIED", error: "The retained audit orchestrator has an unrecognized PowerShell count expression; no compatibility change was applied." };
-  }
-  await writeFile(runnerEntry, adapted, "utf8");
-  const officialDocsRoot = path.join(auditWorkflow, "official-docs", "reference_source");
-  const result = await runProcess(process.env.PWSH_BIN || "pwsh", [
-    "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", runnerEntry,
-    "-TargetRoot", workspace,
-    "-OutputRoot", outputRoot,
-    "-OfficialDocsRoot", officialDocsRoot,
-    "-MainLimitBytes", "20971520",
-  ], auditRoot, 10 * 60_000);
-  const summaryPath = path.join(outputRoot, "summary.json");
-  await writeFile(path.join(auditRoot, "audit-runtime-adapter.json"), JSON.stringify({
-    adapter: "server-side temporary copy of h5-package-audit-workflow/scripts",
-    retainedSkillEntry: sourceEntry,
-    retainedEntrySha256: originalHash,
-    temporaryEntry: runnerEntry,
-    powerShellCompatibilityChange: compatibilityPatchApplied ? "Wrap the official-document filter result in @() before reading Count for PowerShell 7 strict mode." : "No change was needed; the retained entry already has the compatible count expression.",
-    retainedSourceModified: false,
-  }, null, 2), "utf8");
-  try {
-    const summary = JSON.parse(await readFile(summaryPath, "utf8")) as Record<string, unknown>;
-    const gameResults = Array.isArray(summary.games) ? summary.games as Array<Record<string, unknown>> : [];
-    const gameStatus = gameResults.length === 1 ? String(gameResults[0]?.status ?? "") : "";
-    const officialEvidence = summary.officialEvidence as { complete?: boolean } | undefined;
-    if (summary.status === "FAIL" || gameStatus === "FAIL") return { status: "FAIL", summary };
-    if (result.code === 0 && summary.status === "PASS" && gameStatus === "PASS" && officialEvidence?.complete === true) return { status: "PASS", summary };
-    return { status: "UNVERIFIED", summary, error: result.code === 127 ? "PowerShell Core is unavailable." : `Official audit exit=${result.code}; evidence status=${String(summary.status)}.` };
-  } catch {
-    return { status: "UNVERIFIED", error: `Official audit did not produce summary.json (exit=${result.code}): ${result.output.slice(-2000)}` };
-  }
-}
-
-function label(code: number) { return code === 0 ? "PASS" : code === 2 || code === 127 ? "UNAVAILABLE" : "FAIL"; }
-
-async function markAttention(taskId: string, message: string, details?: string) {
+async function markAttention(taskId: string, workspaceRoot: string, message: string, details?: string) {
   const task = await prisma.gameTask.findUniqueOrThrow({ where: { id: taskId } });
-  const report = ["# Manual attention required", "", message, "", details ?? ""].join("\n");
-  await mkdir(path.join(task.workspacePath, "reports"), { recursive: true });
-  await writeFile(path.join(task.workspacePath, "review-report.md"), report, "utf8");
-  await prisma.gameTask.update({ where: { id: taskId }, data: { status: "NEEDS_ATTENTION", stage: "needs_attention", progress: 100, reviewStatus: "UNVERIFIED", lastError: message, finishedAt: new Date(), workerNumber: null } });
+  const report = ["# Manual Attention Required", "", message, "", details ?? ""].join("\n");
+  const logsDir = path.join(workspaceRoot, "logs");
+  await mkdir(logsDir, { recursive: true });
+  await writeFile(path.join(logsDir, "review-report.md"), report, "utf8");
+  await prisma.gameTask.update({
+    where: { id: taskId },
+    data: { status: "NEEDS_ATTENTION", stage: "needs_attention", progress: 100, reviewStatus: "UNVERIFIED", lastError: message, finishedAt: new Date(), workerNumber: null },
+  });
   await addLog({ taskId, batchId: task.batchId, category: "review", stage: "needs_attention", level: "warn", message });
 }
 
@@ -587,61 +1042,29 @@ async function notifyStage(taskId: string, stageName: string, message: string, l
   await addLog({ taskId, batchId: task?.batchId, category: "stage", stage: stageName, level, message });
 }
 
-async function logAgent(taskId: string, batchId: string, workerNumber: number, stageName: string, result: { mode: string; sessionId: string; exitCode: number; output: string; events: unknown[]; usage?: unknown }) {
-  await addLog({ taskId, batchId, workerNumber, category: "agent", stage: stageName, level: result.exitCode === 0 ? "info" : "error", message: result.output.slice(-12000), details: { mode: result.mode, sessionId: result.sessionId, exitCode: result.exitCode, usage: result.usage, events: result.events.slice(-50) } });
+async function logAgent(
+  taskId: string,
+  batchId: string,
+  workerNumber: number,
+  stageName: string,
+  result: { mode: string; sessionId: string; exitCode: number; output: string; events: unknown[]; usage?: unknown },
+) {
+  await addLog({
+    taskId,
+    batchId,
+    workerNumber,
+    category: "agent",
+    stage: stageName,
+    level: result.exitCode === 0 ? "info" : "error",
+    message: result.output.slice(-12000),
+    details: { mode: result.mode, sessionId: result.sessionId, exitCode: result.exitCode, usage: result.usage, events: result.events.slice(-50) },
+  });
 }
 
-async function writeBatchFiles(batchCode: string, batchId: string, completingTaskId: string) {
-  const tasks = await prisma.gameTask.findMany({ where: { batchId }, orderBy: { gameNumber: "asc" } });
-  if (tasks.some((task) => task.status !== "PASSED")) return;
-  const batch = await prisma.batch.findUniqueOrThrow({ where: { id: batchId }, select: { targetCount: true } });
-  const outputRoot = config.productionRoot;
-  const batchDir = path.join(outputRoot, batchCode);
-  const directEntries = await readdir(batchDir, { withFileTypes: true });
-  const candidateGames = directEntries.filter((entry) => entry.isDirectory() && entry.name.startsWith("Game-"));
-  const actualGameRoots: string[] = [];
-  for (const entry of candidateGames) {
-    const gameRoot = path.join(batchDir, entry.name);
-    const hasIndex = await access(path.join(gameRoot, "index.html")).then(() => true, () => false);
-    const hasManifest = await access(path.join(gameRoot, "manifest.json")).then(() => true, () => false);
-    if (hasIndex && hasManifest) actualGameRoots.push(gameRoot);
-  }
-  const pendingDirectories = [batchDir];
-  const zipFiles: string[] = [];
-  while (pendingDirectories.length) {
-    const directory = pendingDirectories.pop()!;
-    for (const entry of await readdir(directory, { withFileTypes: true })) {
-      const item = path.join(directory, entry.name);
-      if (entry.isDirectory()) pendingDirectories.push(item);
-      else if (entry.isFile() && path.extname(entry.name).toLowerCase() === ".zip") zipFiles.push(item);
-    }
-  }
-  const boundary = {
-    batchCode,
-    expectedTaskCount: batch.targetCount,
-    actualTaskCount: tasks.length,
-    expectedGameRootCount: batch.targetCount,
-    actualGameRootCount: actualGameRoots.length,
-    zipFiles,
-    status: tasks.length === batch.targetCount && actualGameRoots.length === batch.targetCount && zipFiles.length === 0 ? "PASS" : "FAIL",
-    checkedAt: new Date().toISOString(),
-  };
-  const boundaryPath = path.join(config.logRoot, "evidence", batchId, "batch-boundary.json");
-  await mkdir(path.dirname(boundaryPath), { recursive: true });
-  await writeFile(boundaryPath, JSON.stringify(boundary, null, 2), "utf8");
-  if (boundary.status !== "PASS") {
-    await markAttention(completingTaskId, "批次目录边界检查失败：游戏目录数量不符，或发现 ZIP 文件。批次未归档。", JSON.stringify(boundary, null, 2));
-    return;
-  }
-  const rows = [["game_number", "game_folder", "idea_id", "idea_description", "review_status"]];
-  for (const task of tasks) rows.push([String(task.gameNumber), `Game-${String(task.gameNumber).padStart(3, "0")}`, task.ideaId, task.ideaDescription, task.reviewStatus ?? "PASS"]);
-  const csv = rows.map((row) => row.map((cell) => `"${cell.replaceAll('"', '""')}"`).join(",")).join("\r\n") + "\r\n";
-  const generatedAssets = await prisma.assetGeneration.count({ where: { taskId: { in: tasks.map((task) => task.id) }, status: "generated", provider: "cli-imagegen-reported" } });
-  const runtimeModes = [...new Set(tasks.map((task) => task.runtimeMode || "unknown"))].join(", ");
-  const repairs = tasks.reduce((total, task) => total + task.repairAttempts, 0);
-  const summary = `# ${batchCode} production summary\n\n- Target games: ${tasks.length}\n- Review-approved: ${tasks.filter((task) => task.reviewStatus === "PASS").length}\n- Agent runtime: ${runtimeModes}\n- CLI image assets with validated files and provenance manifests: ${generatedAssets}\n- Automatic repair attempts: ${repairs}\n- Batch boundary: PASS (${boundary.actualGameRootCount} game roots, no ZIP files)\n- Completed at: ${new Date().toISOString()}\n\nOnly games with formal package-audit, development-skill, and Harness evidence were archived.\n`;
-  await writeFile(path.join(batchDir, "games-index.csv"), csv, "utf8");
-  await writeFile(path.join(batchDir, "batch-summary.md"), summary, "utf8");
+function tail(value: string) {
+  return value.slice(-3000);
 }
 
-function tail(value: string) { return value.slice(-3000); }
+async function fileOrDirExists(target: string) {
+  return access(target).then(() => true, () => false);
+}

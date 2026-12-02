@@ -1,0 +1,12 @@
+{
+  "name": "Spinning Gold Coin",
+  "tags": [
+    "coin",
+    "collectible",
+    "reward",
+    "pickup",
+    "animated"
+  ],
+  "description": "Shiny golden pickup coin with continuous Spin animation.",
+  "source": "seed"
+}

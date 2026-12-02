@@ -5,6 +5,8 @@ import { InvalidBatchPathError, resolveBatchPath } from "./safe-path.js";
 export type TaskPathContext = {
   id: string;
   gameNumber: number;
+  gameSlug?: string | null;
+  packagePath?: string | null;
   workspacePath?: string | null;
   artifactPath?: string | null;
   batch?: { code?: string | null } | null;
@@ -27,7 +29,8 @@ export type WorkspaceFileEntry = {
   name: string;
   size: number;
   updatedAt: string;
-  category: "image" | "audio" | "code" | "config" | "report" | "other";
+  category: "image" | "audio" | "model" | "code" | "config" | "report" | "other";
+  scope?: "package" | "work";
   url: string;
 };
 
@@ -47,6 +50,14 @@ export type VisualAssetItem = {
   canRegenerate: boolean;
 };
 
+export type ModelAssetItem = {
+  name: string;
+  path: string;
+  size: number;
+  updatedAt: string;
+  url: string;
+};
+
 export type WorkspaceReportItem = {
   name: string;
   path: string;
@@ -55,25 +66,41 @@ export type WorkspaceReportItem = {
   url: string;
 };
 
+export type PlaytestFrameItem = {
+  id: string;
+  name: string;
+  label: string;
+  path: string;
+  size: number;
+  updatedAt: string;
+  url: string;
+};
+
 export type TaskWorkspaceSnapshot = {
   exists: boolean;
+  isolatedPackage: boolean;
+  gameSlug: string | null;
   location: "archived" | "staging" | "custom" | null;
   hasPlayableIndex: boolean;
   previewUrl: string | null;
+  exportUrl: string | null;
   posterUrl: string | null;
   iconUrl: string | null;
   manifest: Record<string, unknown> | null;
   files: WorkspaceFileEntry[];
   visualAssets: VisualAssetItem[];
+  modelAssets: ModelAssetItem[];
+  playtestFrames: PlaytestFrameItem[];
   reports: WorkspaceReportItem[];
 };
 
 const IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".avif"]);
 const AUDIO_EXTENSIONS = new Set([".mp3", ".ogg", ".wav", ".m4a", ".aac", ".webm"]);
+const MODEL_EXTENSIONS = new Set([".glb", ".gltf"]);
 const CODE_EXTENSIONS = new Set([".html", ".htm", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".css"]);
 const CONFIG_EXTENSIONS = new Set([".json", ".webmanifest", ".yaml", ".yml"]);
-const SKIP_DIRECTORIES = new Set(["node_modules", ".git", "__pycache__", ".cache"]);
-const MAX_WORKSPACE_FILES = 260;
+const SKIP_DIRECTORIES = new Set(["node_modules", ".git", "__pycache__", ".cache", "sessions"]);
+const MAX_WORKSPACE_FILES = 320;
 
 function previewHref(taskId: string, relativePath: string) {
   const encodedSegments = relativePath
@@ -84,7 +111,33 @@ function previewHref(taskId: string, relativePath: string) {
   return `/api/tasks/${encodeURIComponent(taskId)}/preview/${encodedSegments}`;
 }
 
-function candidateRelativePaths(productionRoot: string, task: TaskPathContext): Array<{ relative: string; location: "archived" | "staging" | "custom" }> {
+function normalizeContainerOrHostRel(productionRoot: string, rawPath: string): { relative: string; location: "archived" | "staging" | "custom" } | null {
+  const normalizedSlashes = rawPath.replaceAll("\\", "/");
+  const batchesMarker = normalizedSlashes.match(/(?:^|\/)batches\/(.+?)\/?$/i);
+  if (batchesMarker?.[1]) {
+    const sub = batchesMarker[1].replace(/^\/+|\/+$/g, "");
+    if (sub && !sub.split("/").includes("..")) {
+      return { relative: sub, location: sub.startsWith(".staging/") ? "staging" : "archived" };
+    }
+  }
+  const knownPattern = normalizedSlashes.match(/(?:^|\/)(\.staging\/Batch-\d+\/[^/]+(?:\/package\/[^/]+)?|Batch-\d+\/[^/]+)\/?$/i);
+  if (knownPattern?.[1]) {
+    return {
+      relative: knownPattern[1],
+      location: knownPattern[1].startsWith(".staging/") ? "staging" : "archived",
+    };
+  }
+  const rootResolved = path.resolve(productionRoot);
+  const candidateAbs = path.resolve(rawPath);
+  const rel = path.relative(rootResolved, candidateAbs);
+  if (rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)) {
+    const clean = rel.replaceAll("\\", "/");
+    return { relative: clean, location: clean.startsWith(".staging/") ? "staging" : "custom" };
+  }
+  return null;
+}
+
+function candidateWorkspacePaths(productionRoot: string, task: TaskPathContext): Array<{ relative: string; location: "archived" | "staging" | "custom" }> {
   const candidates: Array<{ relative: string; location: "archived" | "staging" | "custom" }> = [];
   const seen = new Set<string>();
   const push = (relative: string, location: "archived" | "staging" | "custom") => {
@@ -96,51 +149,100 @@ function candidateRelativePaths(productionRoot: string, task: TaskPathContext): 
   };
 
   const batchCode = task.batch?.code?.trim();
+  const slug = task.gameSlug?.trim();
   if (batchCode && /^Batch-\d+$/i.test(batchCode) && Number.isInteger(task.gameNumber) && task.gameNumber > 0) {
-    const gameFolder = `Game-${String(task.gameNumber).padStart(3, "0")}`;
-    push(`${batchCode}/${gameFolder}`, "archived");
-    push(`.staging/${batchCode}/${gameFolder}`, "staging");
+    const padded = String(task.gameNumber).padStart(3, "0");
+    if (slug && /^[A-Za-z0-9-]+$/.test(slug)) {
+      push(`${batchCode}/${slug}`, "archived");
+    }
+    push(`.staging/${batchCode}/slot-${padded}`, "staging");
+    push(`${batchCode}/Game-${padded}`, "archived");
+    push(`.staging/${batchCode}/Game-${padded}`, "staging");
   }
 
-  const rootResolved = path.resolve(productionRoot);
-  for (const rawPath of [task.artifactPath, task.workspacePath]) {
+  for (const rawPath of [task.artifactPath, task.workspacePath, task.packagePath]) {
     if (!rawPath) continue;
-    const normalizedSlashes = rawPath.replaceAll("\\", "/");
-    const match = normalizedSlashes.match(/(?:^|\/)(\.staging\/Batch-\d+\/Game-\d+|Batch-\d+\/Game-\d+)\/?$/i);
-    if (match?.[1]) {
-      push(match[1], match[1].startsWith(".staging/") ? "staging" : "archived");
-      continue;
-    }
-    const candidateAbs = path.resolve(rawPath);
-    const rel = path.relative(rootResolved, candidateAbs);
-    if (rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)) {
-      push(rel, rel.replaceAll("\\", "/").startsWith(".staging/") ? "staging" : "custom");
-    }
+    const mapped = normalizeContainerOrHostRel(productionRoot, rawPath);
+    if (mapped) push(mapped.relative, mapped.location);
   }
 
   return candidates;
 }
 
+export type LocatedTaskLayout = {
+  root: string;
+  packageRoot: string;
+  isolatedPackage: boolean;
+  gameSlug: string | null;
+  relativeToProduction: string;
+  location: "archived" | "staging" | "custom";
+};
+
 export async function locateTaskWorkspace(
   productionRoot: string,
   task: TaskPathContext,
-): Promise<{ root: string; relativeToProduction: string; location: "archived" | "staging" | "custom" } | null> {
+): Promise<LocatedTaskLayout | null> {
   const rootExists = await stat(productionRoot).then((info) => info.isDirectory(), () => false);
   if (!rootExists) return null;
 
-  for (const candidate of candidateRelativePaths(productionRoot, task)) {
+  for (const candidate of candidateWorkspacePaths(productionRoot, task)) {
     try {
       const resolved = await resolveBatchPath(productionRoot, candidate.relative);
       const info = await lstat(resolved.target);
-      if (info.isDirectory() && !info.isSymbolicLink()) {
+      if (!info.isDirectory() || info.isSymbolicLink()) continue;
+
+      const packageContainer = path.join(resolved.target, "package");
+      const hasPkgContainer = await lstat(packageContainer).then((s) => s.isDirectory() && !s.isSymbolicLink(), () => false);
+      if (hasPkgContainer) {
+        const preferredSlug = task.gameSlug?.trim();
+        if (preferredSlug && /^[A-Za-z0-9-]+$/.test(preferredSlug)) {
+          const slugDir = path.join(packageContainer, preferredSlug);
+          const slugExists = await lstat(slugDir).then((s) => s.isDirectory() && !s.isSymbolicLink(), () => false);
+          if (slugExists) {
+            return {
+              root: resolved.target,
+              packageRoot: slugDir,
+              isolatedPackage: true,
+              gameSlug: preferredSlug,
+              relativeToProduction: resolved.relativePath,
+              location: candidate.location,
+            };
+          }
+        }
+        const entries = await readdir(packageContainer, { withFileTypes: true }).catch(() => []);
+        const subdirs = entries.filter((e) => e.isDirectory() && !e.isSymbolicLink() && /^[A-Za-z0-9-]+$/.test(e.name));
+        if (subdirs.length > 0) {
+          const chosen = subdirs[0]!;
+          return {
+            root: resolved.target,
+            packageRoot: path.join(packageContainer, chosen.name),
+            isolatedPackage: true,
+            gameSlug: chosen.name,
+            relativeToProduction: resolved.relativePath,
+            location: candidate.location,
+          };
+        }
         return {
           root: resolved.target,
+          packageRoot: resolved.target,
+          isolatedPackage: true,
+          gameSlug: preferredSlug || null,
           relativeToProduction: resolved.relativePath,
           location: candidate.location,
         };
       }
+
+      const folderLeaf = path.basename(resolved.target);
+      return {
+        root: resolved.target,
+        packageRoot: resolved.target,
+        isolatedPackage: false,
+        gameSlug: task.gameSlug?.trim() || (/^[A-Za-z0-9-]+$/.test(folderLeaf) ? folderLeaf : null),
+        relativeToProduction: resolved.relativePath,
+        location: candidate.location,
+      };
     } catch {
-      // Candidate directory does not exist yet or was rejected; try the next safe candidate.
+      // Candidate directory does not exist yet or was rejected; try next candidate.
     }
   }
   return null;
@@ -153,7 +255,7 @@ export async function summarizeTaskVisuals(productionRoot: string, task: TaskPat
   }
   const checkFile = async (rel: string) => {
     try {
-      const resolved = await resolveBatchPath(found.root, rel);
+      const resolved = await resolveBatchPath(found.packageRoot, rel);
       const info = await lstat(resolved.target);
       return info.isFile() && !info.isSymbolicLink();
     } catch {
@@ -180,23 +282,48 @@ export async function resolveTaskPreviewFile(
   productionRoot: string,
   task: TaskPathContext,
   requestedSubPath = "",
-): Promise<{ filePath: string; relativePath: string } | null> {
+): Promise<{ rootDir: string; sendPath: string; filePath: string; relativePath: string } | null> {
   const cleanSubPath = requestedSubPath.replace(/^\/+/, "") || "index.html";
   const found = await locateTaskWorkspace(productionRoot, task);
   if (!found) return null;
 
-  const resolved = await resolveBatchPath(found.root, cleanSubPath);
+  if (cleanSubPath.startsWith("_work/")) {
+    const workRel = cleanSubPath.slice("_work/".length);
+    if (!workRel) return null;
+    const resolved = await resolveBatchPath(found.root, workRel);
+    const info = await lstat(resolved.target);
+    if (info.isSymbolicLink() || !info.isFile()) return null;
+    return {
+      rootDir: resolved.root,
+      sendPath: resolved.relativePath,
+      filePath: resolved.target,
+      relativePath: `_work/${resolved.relativePath}`,
+    };
+  }
+
+  const resolved = await resolveBatchPath(found.packageRoot, cleanSubPath);
   const info = await lstat(resolved.target);
   if (info.isSymbolicLink() || !info.isFile()) return null;
-  return { filePath: resolved.target, relativePath: resolved.relativePath };
+  return {
+    rootDir: resolved.root,
+    sendPath: resolved.relativePath,
+    filePath: resolved.target,
+    relativePath: resolved.relativePath,
+  };
 }
 
-function classifyFile(relativePath: string): WorkspaceFileEntry["category"] {
+function classifyFile(relativePath: string, scope: "package" | "work" = "package"): WorkspaceFileEntry["category"] {
   const lower = relativePath.toLowerCase();
   const ext = path.posix.extname(lower);
-  if (lower === "review-report.md" || lower.startsWith("reports/")) return "report";
+  if (MODEL_EXTENSIONS.has(ext)) return "model";
   if (IMAGE_EXTENSIONS.has(ext)) return "image";
   if (AUDIO_EXTENSIONS.has(ext)) return "audio";
+  if (
+    scope === "work" && (lower.endsWith(".md") || lower.startsWith("logs/") || lower.startsWith("reports/"))
+  ) {
+    return "report";
+  }
+  if (lower === "review-report.md" || lower.startsWith("reports/") || lower.startsWith("logs/")) return "report";
   if (CONFIG_EXTENSIONS.has(ext)) return "config";
   if (CODE_EXTENSIONS.has(ext)) return "code";
   return "other";
@@ -219,6 +346,48 @@ async function readSafeJsonSummary(gameRoot: string, candidates: string[]): Prom
   return null;
 }
 
+async function walkTree(
+  baseDir: string,
+  taskId: string,
+  scope: "package" | "work",
+  urlPrefix = "",
+  limit = MAX_WORKSPACE_FILES,
+): Promise<WorkspaceFileEntry[]> {
+  const files: WorkspaceFileEntry[] = [];
+  const queue: Array<{ abs: string; rel: string }> = [{ abs: baseDir, rel: "" }];
+  while (queue.length > 0 && files.length < limit) {
+    const current = queue.shift()!;
+    const entries = await readdir(current.abs, { withFileTypes: true }).catch(() => []);
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (files.length >= limit) break;
+      if (entry.isSymbolicLink()) continue;
+      const rel = current.rel ? `${current.rel}/${entry.name}` : entry.name;
+      const targetAbs = path.join(current.abs, entry.name);
+      if (entry.isDirectory()) {
+        if (SKIP_DIRECTORIES.has(entry.name)) continue;
+        if (scope === "work" && entry.name === "package") continue;
+        if (rel === "reports/sessions") continue;
+        queue.push({ abs: targetAbs, rel });
+      } else if (entry.isFile()) {
+        const info = await stat(targetAbs).catch(() => null);
+        if (!info) continue;
+        const hrefRel = urlPrefix ? `${urlPrefix}/${rel}` : rel;
+        files.push({
+          path: urlPrefix ? `[work]/${rel}` : rel,
+          name: entry.name,
+          size: info.size,
+          updatedAt: info.mtime.toISOString(),
+          category: classifyFile(rel, scope),
+          scope,
+          url: previewHref(taskId, hrefRel),
+        });
+      }
+    }
+  }
+  return files;
+}
+
 export async function inspectTaskWorkspace(
   productionRoot: string,
   task: TaskPathContext,
@@ -228,9 +397,12 @@ export async function inspectTaskWorkspace(
   if (!found) {
     return {
       exists: false,
+      isolatedPackage: false,
+      gameSlug: task.gameSlug ?? null,
       location: null,
       hasPlayableIndex: false,
       previewUrl: null,
+      exportUrl: null,
       posterUrl: null,
       iconUrl: null,
       manifest: null,
@@ -250,50 +422,33 @@ export async function inspectTaskWorkspace(
         updatedAt: new Date(asset.updatedAt).toISOString(),
         canRegenerate: true,
       })),
+      modelAssets: [],
+      playtestFrames: [],
       reports: [],
     };
   }
 
-  const files: WorkspaceFileEntry[] = [];
-  const queue: Array<{ abs: string; rel: string }> = [{ abs: found.root, rel: "" }];
+  const packageFiles = found.packageRoot !== found.root || !found.isolatedPackage
+    ? await walkTree(found.packageRoot, task.id, "package", "")
+    : [];
+  const workFiles = found.isolatedPackage
+    ? await walkTree(found.root, task.id, "work", "_work", 80)
+    : [];
+  const files = [...packageFiles, ...workFiles];
 
-  while (queue.length > 0 && files.length < MAX_WORKSPACE_FILES) {
-    const current = queue.shift()!;
-    const entries = await readdir(current.abs, { withFileTypes: true }).catch(() => []);
-    entries.sort((a, b) => a.name.localeCompare(b.name));
-    for (const entry of entries) {
-      if (files.length >= MAX_WORKSPACE_FILES) break;
-      if (entry.isSymbolicLink()) continue;
-      const rel = current.rel ? `${current.rel}/${entry.name}` : entry.name;
-      const targetAbs = path.join(current.abs, entry.name);
-      if (entry.isDirectory()) {
-        if (SKIP_DIRECTORIES.has(entry.name) || rel === "reports/sessions") continue;
-        queue.push({ abs: targetAbs, rel });
-      } else if (entry.isFile()) {
-        const info = await stat(targetAbs).catch(() => null);
-        if (!info) continue;
-        files.push({
-          path: rel,
-          name: entry.name,
-          size: info.size,
-          updatedAt: info.mtime.toISOString(),
-          category: classifyFile(rel),
-          url: previewHref(task.id, rel),
-        });
-      }
-    }
-  }
-
-  const byPath = new Map(files.map((file) => [file.path, file]));
+  const byPath = new Map(packageFiles.map((file) => [file.path, file]));
   const hasPlayableIndex = byPath.has("index.html");
   const posterFile = byPath.get("cover/poster.jpg") ?? byPath.get("cover/poster.png") ?? byPath.get("cover/poster.webp") ?? null;
   const iconFile = byPath.get("icon.png") ?? null;
-  const manifest = await readSafeJsonSummary(found.root, ["manifest.json", "game_config.json", "game-config.json"]);
+  const manifest = await readSafeJsonSummary(found.packageRoot, ["manifest.json", "game_config.json", "game-config.json"]);
 
   const matchedImagePaths = new Set<string>();
+  const seenAssetIds = new Set<string>();
   const visualAssets: VisualAssetItem[] = [];
 
   for (const record of dbAssets) {
+    if (seenAssetIds.has(record.assetId)) continue;
+    seenAssetIds.add(record.assetId);
     let matchedFile: WorkspaceFileEntry | undefined;
     if (record.outputPath) {
       const normalizedOut = record.outputPath.replaceAll("\\", "/");
@@ -303,12 +458,16 @@ export async function inspectTaskWorkspace(
         if (assetsIdx >= 0) matchedFile = byPath.get(normalizedOut.slice(assetsIdx));
       }
       if (!matchedFile) {
+        const coverIdx = normalizedOut.lastIndexOf("cover/");
+        if (coverIdx >= 0) matchedFile = byPath.get(normalizedOut.slice(coverIdx));
+      }
+      if (!matchedFile) {
         const baseName = path.posix.basename(normalizedOut);
-        matchedFile = files.find((item) => item.category === "image" && item.name === baseName);
+        matchedFile = packageFiles.find((item) => item.category === "image" && item.name === baseName);
       }
     }
     if (!matchedFile) {
-      matchedFile = files.find(
+      matchedFile = packageFiles.find(
         (item) => item.category === "image" && path.posix.basename(item.name, path.posix.extname(item.name)) === record.assetId,
       );
     }
@@ -321,7 +480,7 @@ export async function inspectTaskWorkspace(
       relativePath: matchedFile?.path ?? null,
       url: matchedFile?.url ?? null,
       prompt: record.prompt,
-      status: record.status,
+      status: matchedFile && record.status !== "generated" ? "generated" : record.status,
       provider: record.provider,
       error: record.error,
       size: matchedFile?.size ?? null,
@@ -330,11 +489,14 @@ export async function inspectTaskWorkspace(
     });
   }
 
-  for (const file of files) {
+  for (const file of packageFiles) {
     if (file.category !== "image" || matchedImagePaths.has(file.path)) continue;
+    // Skip duplicate assets/icon.png or assets/poster.png if root icon.png or cover/poster.jpg was already matched
+    const stem = path.posix.basename(file.name, path.posix.extname(file.name));
+    if (seenAssetIds.has(stem) && (stem === "icon" || stem === "poster")) continue;
     visualAssets.push({
       key: `file-${file.path}`,
-      assetId: path.posix.basename(file.name, path.posix.extname(file.name)),
+      assetId: stem,
       recordId: null,
       fileName: file.name,
       relativePath: file.path,
@@ -349,8 +511,43 @@ export async function inspectTaskWorkspace(
     });
   }
 
+  const seenModelNames = new Set<string>();
+  const modelAssets: ModelAssetItem[] = [...packageFiles, ...workFiles]
+    .filter((file) => {
+      if (file.category !== "model") return false;
+      if (seenModelNames.has(file.name)) return false;
+      seenModelNames.add(file.name);
+      return true;
+    })
+    .map((file) => ({
+      name: file.name,
+      path: file.path,
+      size: file.size,
+      updatedAt: file.updatedAt,
+      url: file.url,
+    }));
+
+  const FRAME_LABELS: Record<string, string> = {
+    "01-home-cover.png": "01 · 首页封面",
+    "02-onboarding-3s.png": "02 · 开局3秒钩子",
+    "03-action-climax.png": "03 · 交互高潮层级",
+    "04-result-loop.png": "04 · 结算与重开闭环",
+  };
+  const playtestFrames: PlaytestFrameItem[] = workFiles
+    .filter((file) => file.category === "image" && file.path.includes("playtest-frames/"))
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((file) => ({
+      id: path.posix.basename(file.name, path.posix.extname(file.name)),
+      name: file.name,
+      label: FRAME_LABELS[file.name] || file.name,
+      path: file.path,
+      size: file.size,
+      updatedAt: file.updatedAt,
+      url: file.url,
+    }));
+
   const reports: WorkspaceReportItem[] = files
-    .filter((file) => file.category === "report" && (file.path.endsWith(".md") || file.path.endsWith(".json")))
+    .filter((file) => file.category === "report" && (file.name.endsWith(".md") || file.name.endsWith(".json")))
     .map((file) => ({
       name: file.name,
       path: file.path,
@@ -361,14 +558,19 @@ export async function inspectTaskWorkspace(
 
   return {
     exists: true,
+    isolatedPackage: found.isolatedPackage,
+    gameSlug: found.gameSlug ?? (typeof manifest?.name === "string" ? manifest.name : null),
     location: found.location,
     hasPlayableIndex,
     previewUrl: hasPlayableIndex ? previewHref(task.id, "index.html") : null,
+    exportUrl: hasPlayableIndex ? `/api/tasks/${encodeURIComponent(task.id)}/export` : null,
     posterUrl: posterFile?.url ?? null,
     iconUrl: iconFile?.url ?? null,
     manifest,
     files,
     visualAssets,
+    modelAssets,
+    playtestFrames,
     reports,
   };
 }

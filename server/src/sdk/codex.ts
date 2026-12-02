@@ -180,7 +180,8 @@ async function execute(options: SdkExecuteOptions): Promise<CliResult> {
   let sessionId = options.sessionId || "";
   let completed = false;
   let usage: CliUsage | undefined;
-  let error: string | undefined;
+  let fatalError: string | undefined;
+  let transientStreamError: string | undefined;
   let output = "";
   const emit = async (event: Omit<CliEvent, "at">) => {
     const normalized = { ...event, text: redact(event.text).slice(-30_000), at: new Date().toISOString() };
@@ -192,14 +193,23 @@ async function execute(options: SdkExecuteOptions): Promise<CliResult> {
     options.signal.throwIfAborted();
     if (options.sessionId && !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(options.sessionId)) throw new Error("Codex resume requires an explicit session UUID");
     const executable = await resolveCodexExecutable(options.executablePath, env);
-    const codex = new Codex({ codexPathOverride: executable, env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")) });
+    const cleanEnv = Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
+    const codex = new Codex({
+      codexPathOverride: executable,
+      env: cleanEnv,
+      ...(options.isolateMcpServers ? { config: { mcp_servers: {} } } : {}),
+    });
     const threadOptions: ThreadOptions = {
       workingDirectory: options.workspace, sandboxMode: "workspace-write", approvalPolicy: "never", skipGitRepoCheck: true,
+      ...(options.isolateMcpServers ? { webSearchMode: "disabled" } : {}),
       ...(options.model ? { model: options.model } : {}),
       ...(options.reasoningEffort ? { modelReasoningEffort: options.reasoningEffort as ThreadOptions["modelReasoningEffort"] } : {}),
     };
     const thread = options.sessionId ? codex.resumeThread(options.sessionId, threadOptions) : codex.startThread({ ...threadOptions, threadSource: "h5-game-factory" });
-    const stream = await thread.runStreamed(options.prompt, { signal: runController.signal });
+    const turnInput = options.imagePaths?.length
+      ? [{ type: "text" as const, text: options.prompt }, ...options.imagePaths.map((imgPath) => ({ type: "local_image" as const, path: imgPath }))]
+      : options.prompt;
+    const stream = await thread.runStreamed(turnInput, { signal: runController.signal });
     for await (const event of stream.events) {
       options.signal.throwIfAborted();
       switch (event.type) {
@@ -218,21 +228,35 @@ async function execute(options: SdkExecuteOptions): Promise<CliResult> {
         }
         case "turn.completed":
           completed = true;
+          transientStreamError = undefined;
           usage = { inputTokens: event.usage.input_tokens, outputTokens: event.usage.output_tokens, cachedInputTokens: event.usage.cached_input_tokens };
           await emit({ type: "usage", text: JSON.stringify(usage), status: "completed" });
           break;
-        case "turn.failed": error = event.error.message; await emit({ type: "error", text: error, status: "failed" }); break;
-        case "error": error = event.message; await emit({ type: "error", text: error, status: "failed" }); break;
+        case "turn.failed":
+          fatalError = event.error.message;
+          await emit({ type: "error", text: fatalError, status: "failed" });
+          break;
+        case "error": {
+          const isTransientNotice = /^(?:Reconnecting\.\.\.|Codex is ignoring \d+ unrecognized configuration)/i.test(event.message);
+          if (!isTransientNotice) transientStreamError = event.message;
+          else transientStreamError ||= event.message;
+          await emit({
+            type: isTransientNotice ? "status" : "error",
+            text: event.message,
+            status: isTransientNotice ? "reconnecting" : "warning",
+          });
+          break;
+        }
       }
     }
-    if (!sessionId || !completed) error ||= "Codex SDK stream ended without a completed turn and session";
+    if (!sessionId || !completed) fatalError ||= transientStreamError || "Codex SDK stream ended without a completed turn and session";
   } catch (cause) {
     runController.abort(cause);
-    error = options.signal.aborted ? "Codex turn cancelled" : cause instanceof Error ? cause.message : String(cause);
+    fatalError = options.signal.aborted ? "Codex turn cancelled" : cause instanceof Error ? cause.message : String(cause);
   } finally {
     options.signal.removeEventListener("abort", abort);
   }
-  return { sessionId, exitCode: error ? 1 : 0, completed: completed && !error, output: redact(output), events, usage, ...(error ? { error: redact(error) } : {}) };
+  return { sessionId, exitCode: fatalError ? 1 : 0, completed: completed && !fatalError, output: redact(output), events, usage, ...(fatalError ? { error: redact(fatalError) } : {}) };
 }
 
 export const codexSdkAdapter: SdkAdapter = {

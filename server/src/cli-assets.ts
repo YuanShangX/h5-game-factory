@@ -1,153 +1,509 @@
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
+import { access, mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import process from "node:process";
 import sharp from "sharp";
+import { copyLibraryModelsToPackage } from "./assets-3d-library.js";
+import { config } from "./config.js";
 import { prisma } from "./db.js";
-import { config, cliInheritedEnvironment } from "./config.js";
+import { dispatchHostMedia } from "./host-media.js";
 import { acquireApiCall } from "./rate-limit.js";
-import { runLocalProcess } from "./process-runner.js";
-import type { AgentRuntime, AgentTask, AgentResult } from "./runtime.js";
+import type { AgentResult, AgentRuntime, AgentTask } from "./runtime.js";
+import { syncPlatformRuntimeFiles } from "./scaffold.js";
 
-export type AssetRequest = { id: string; prompt: string };
-export function normalizeAssetRequests(items: Array<{ id?: string; prompt?: string }>): AssetRequest[] {
+export type AssetRequest = { id: string; prompt: string; role?: string };
+
+export function normalizeAssetRequests(items: Array<{ id?: string; prompt?: string; role?: string }>): AssetRequest[] {
   if (!items.length) throw new Error("Planning must request at least one CLI-generated image.");
-  const requests = items.map((item, i) => ({ id: String(item.id || `asset-${i + 1}`).replace(/[^a-zA-Z0-9_-]/g, "-").slice(0, 60), prompt: String(item.prompt || "").trim() }));
+  const requests = items.map((item, i) => {
+    const base: AssetRequest = {
+      id: String(item.id || `asset-${i + 1}`).replace(/[^a-zA-Z0-9_-]/g, "-").slice(0, 60),
+      prompt: String(item.prompt || "").trim(),
+    };
+    if (item.role) base.role = String(item.role).trim().toLowerCase();
+    return base;
+  });
   if (requests.some((item) => !item.prompt)) throw new Error("Asset prompt must not be empty.");
   if (new Set(requests.map((item) => item.id)).size !== requests.length) throw new Error("Asset request IDs must be unique.");
   return requests;
 }
 
 // Validate the actual files and CLI's provenance manifest, not a claimed PASS string.
-// The provider is deliberately labelled cli-imagegen-reported; image origin is also
-// retained in the CLI event log and inspected by the original game audit workflow.
 export async function validateCliAssets(workspace: string, requests: AssetRequest[], expectedProvider = "cli-imagegen") {
   const root = await realpath(workspace);
   const assetsRoot = await realpath(path.join(root, "assets"));
   if (!isWithin(root, assetsRoot)) throw new Error("Asset directory escapes the game workspace.");
-  const manifest = JSON.parse(await readFile(path.join(root, "reports", "asset-generation.json"), "utf8"));
+  const manifestCandidates = [
+    path.join(root, "reports", "asset-generation.json"),
+    path.join(root, "work", "asset-generation.json"),
+  ];
+  let rawManifest = "";
+  for (const candidate of manifestCandidates) {
+    try {
+      rawManifest = await readFile(candidate, "utf8");
+      break;
+    } catch { /* try next */ }
+  }
+  if (!rawManifest) {
+    rawManifest = await readFile(manifestCandidates[0]!, "utf8");
+  }
+  const manifest = JSON.parse(rawManifest);
   const manifestProvider = expectedProvider === "codex-imagegen" ? "cli-imagegen" : expectedProvider;
-  if (manifest.provider !== manifestProvider || !Array.isArray(manifest.assets)) throw new Error(`${expectedProvider} must save reports/asset-generation.json with image generation provenance.`);
+  if (manifest.provider !== manifestProvider || !Array.isArray(manifest.assets)) {
+    throw new Error(`${expectedProvider} must save reports/asset-generation.json with image generation provenance.`);
+  }
   const results = [];
   for (const request of requests) {
     const matches = manifest.assets.filter((item: Record<string, unknown>) => item.id === request.id);
     if (matches.length !== 1) throw new Error(`Asset manifest missing or duplicated: ${request.id}`);
     const entry = matches[0];
     const expectedTool = expectedProvider === "skills-image2" ? "skills-image2" : "image_gen";
-    if (entry.tool !== expectedTool || entry.prompt !== request.prompt || typeof entry.path !== "string" || !entry.path.startsWith("assets/") || entry.path.includes("\\") || path.isAbsolute(entry.path)) throw new Error(`Invalid image generation record: ${request.id}`);
+    if (
+      entry.tool !== expectedTool ||
+      entry.prompt !== request.prompt ||
+      typeof entry.path !== "string" ||
+      !entry.path.startsWith("assets/") ||
+      entry.path.includes("\\") ||
+      path.isAbsolute(entry.path)
+    ) {
+      throw new Error(`Invalid image generation record: ${request.id}`);
+    }
     const target = await realpath(path.resolve(root, entry.path));
     if (!isWithin(assetsRoot, target)) throw new Error(`Asset path escapes this game's assets directory: ${request.id}`);
     const file = await stat(target);
     if (!file.isFile() || file.size < 64 || file.size > 50 * 1024 * 1024) throw new Error(`Invalid image file size: ${request.id}`);
     const imageBytes = await readFile(target);
     const metadata = await sharp(imageBytes, { limitInputPixels: 50_000_000 }).metadata();
-    if (!["png", "jpeg", "webp"].includes(metadata.format || "") || !metadata.width || !metadata.height) throw new Error(`Asset is not a supported raster image: ${request.id}`);
+    if (!["png", "jpeg", "webp"].includes(metadata.format || "") || !metadata.width || !metadata.height) {
+      throw new Error(`Asset is not a supported raster image: ${request.id}`);
+    }
     await sharp(imageBytes, { limitInputPixels: 50_000_000, failOn: "warning" }).stats();
-    results.push({ assetId: request.id, prompt: request.prompt, path: target, provider: expectedProvider === "cli-imagegen" ? "cli-imagegen-reported" : expectedProvider, status: "generated" as const });
+    results.push({
+      assetId: request.id,
+      prompt: request.prompt,
+      path: target,
+      provider: expectedProvider === "cli-imagegen" ? "cli-imagegen-reported" : expectedProvider,
+      status: "generated" as const,
+    });
   }
   return results;
 }
-function isWithin(root: string, target: string) { const relative = path.relative(root, target); return relative !== "" && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative); }
 
-export async function generateCliAssets(runtime: AgentRuntime, task: AgentTask, requests: AssetRequest[]) {
+function isWithin(root: string, target: string) {
+  const relative = path.relative(root, target);
+  return relative !== "" && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
+async function postProcessBitmapIntoPackage(
+  rawBytes: Buffer,
+  req: AssetRequest,
+  packageDir: string,
+): Promise<{ outputAbs: string; relativeUrl: string; aspectRatio: string; subtype: string }> {
+  const meta = await sharp(rawBytes, { limitInputPixels: 50_000_000 }).metadata();
+  if (!["png", "jpeg", "webp"].includes(meta.format || "") || !meta.width || !meta.height) {
+    throw new Error(`Generated bytes for ${req.id} are not a valid PNG/JPEG/WebP image.`);
+  }
+  await sharp(rawBytes, { limitInputPixels: 50_000_000, failOn: "warning" }).stats();
+
+  const role = (req.role || "").toLowerCase();
+  const isIcon = req.id === "icon" || role === "icon";
+  const isPoster = req.id === "poster" || role === "poster";
+
+  if (isIcon) {
+    const iconAbs = path.join(packageDir, "icon.png");
+    const assetCopyAbs = path.join(packageDir, "assets", "icon.png");
+    await mkdir(path.dirname(assetCopyAbs), { recursive: true });
+    const iconBuf = await sharp(rawBytes).resize(512, 512, { fit: "cover" }).png({ compressionLevel: 9 }).toBuffer();
+    await Promise.all([writeFile(iconAbs, iconBuf), writeFile(assetCopyAbs, iconBuf)]);
+    return { outputAbs: assetCopyAbs, relativeUrl: "assets/icon.png", aspectRatio: "1:1", subtype: "icon" };
+  }
+
+  if (isPoster) {
+    const posterAbs = path.join(packageDir, "cover", "poster.jpg");
+    await mkdir(path.dirname(posterAbs), { recursive: true });
+    let quality = 84;
+    let posterBuf = await sharp(rawBytes).resize(720, 1280, { fit: "cover" }).jpeg({ quality, mozjpeg: true }).toBuffer();
+    while (posterBuf.length >= 470 * 1024 && quality > 45) {
+      quality -= 10;
+      posterBuf = await sharp(rawBytes).resize(720, 1280, { fit: "cover" }).jpeg({ quality, mozjpeg: true }).toBuffer();
+    }
+    await writeFile(posterAbs, posterBuf);
+    return { outputAbs: posterAbs, relativeUrl: "cover/poster.jpg", aspectRatio: "9:16", subtype: "poster" };
+  }
+
+  const outRel = `assets/${req.id}.png`;
+  const outAbs = path.join(packageDir, "assets", `${req.id}.png`);
+  await mkdir(path.dirname(outAbs), { recursive: true });
+
+  let pipeline = sharp(rawBytes);
+  if (meta.hasAlpha && role !== "background") {
+    try {
+      const trimmed = await sharp(rawBytes).trim({ threshold: 10 }).extend({
+        top: 6,
+        bottom: 6,
+        left: 6,
+        right: 6,
+        background: { r: 0, g: 0, b: 0, alpha: 0 },
+      }).toBuffer();
+      pipeline = sharp(trimmed);
+    } catch {
+      pipeline = sharp(rawBytes);
+    }
+  }
+
+  const finalBuf = await pipeline
+    .resize({ width: 1024, height: 1024, fit: "inside", withoutEnlargement: true })
+    .png({ compressionLevel: 9 })
+    .toBuffer();
+  await writeFile(outAbs, finalBuf);
+  return {
+    outputAbs: outAbs,
+    relativeUrl: outRel,
+    aspectRatio: role === "background" ? "9:16" : "1:1",
+    subtype: role || "sprite",
+  };
+}
+
+export async function upsertAssetMapEntries(
+  packageDir: string,
+  newEntries: Array<{ id: string; url: string; type: "image" | "audio" | "animation"; subtype: string; aspect_ratio: string; prompt: string }>,
+) {
+  const mapPath = path.join(packageDir, "asset_map.json");
+  let existing: Array<Record<string, unknown>> = [];
+  try {
+    const parsed = JSON.parse(await readFile(mapPath, "utf8")) as { assets?: Array<Record<string, unknown>> };
+    if (Array.isArray(parsed.assets)) existing = parsed.assets;
+  } catch { /* start fresh */ }
+
+  const incomingIds = new Set(newEntries.map((e) => e.id));
+  const filtered = existing.filter((item) => typeof item.id === "string" && !incomingIds.has(item.id));
+  const merged = [...filtered, ...newEntries];
+  await writeFile(mapPath, JSON.stringify({ assets: merged }, null, 2), "utf8");
+}
+
+export function formatPlanned2dAssetsSummary(requests: AssetRequest[]): string[] {
+  return requests.map((req) => {
+    const role = (req.role || "").toLowerCase();
+    if (req.id === "icon" || role === "icon") return `  - 2D Icon \`icon\` -> \`assets/icon.png\` & \`icon.png\``;
+    if (req.id === "poster" || role === "poster") return `  - 2D Poster \`poster\` -> \`cover/poster.jpg\``;
+    return `  - 2D Sprite \`${req.id}\` -> \`assets/${req.id}.png\` (role: ${role || "sprite"})`;
+  });
+}
+
+export async function generateCliAssets(
+  runtime: AgentRuntime,
+  task: AgentTask,
+  requests: AssetRequest[],
+  packageDir?: string,
+  options?: { deferManifestWrite?: boolean },
+) {
   if (runtime.simulation) throw new Error("Simulation cannot generate production image assets.");
-  await mkdir(path.join(task.workspace, "assets"), { recursive: true });
-  await mkdir(path.join(task.workspace, "reports"), { recursive: true });
-  await writeFile(path.join(task.workspace, "reports", "asset-requests.json"), JSON.stringify(requests, null, 2));
-  const settings = Object.fromEntries((await prisma.setting.findMany({ where: { key: { in: ["assetProvider", "image2BaseUrl", "image2Model", "image2ApiKey"] } } })).map((row) => [row.key, row.value]));
+  const targetPackageDir = packageDir ? path.resolve(packageDir) : path.resolve(task.workspace);
+  await Promise.all([
+    mkdir(path.join(targetPackageDir, "assets"), { recursive: true }),
+    mkdir(path.join(targetPackageDir, "cover"), { recursive: true }),
+    mkdir(path.join(task.workspace, "work"), { recursive: true }),
+    mkdir(path.join(task.workspace, "reports"), { recursive: true }),
+  ]);
+  await writeFile(path.join(task.workspace, "work", "asset-requests.json"), JSON.stringify(requests, null, 2));
+
+  const settings = Object.fromEntries(
+    (await prisma.setting.findMany({ where: { key: { in: ["assetProvider", "image2BaseUrl", "image2Model", "image2ApiKey"] } } })).map((row) => [
+      row.key,
+      row.value,
+    ]),
+  );
   const assetProvider = task.assetProvider ?? String(settings.assetProvider || "codex-imagegen");
   if (!new Set(["codex-imagegen", "skills-image2"]).has(assetProvider)) throw new Error(`Unsupported image provider: ${assetProvider}`);
   const dbProvider = assetProvider === "codex-imagegen" ? "codex-imagegen" : "skills-image2";
-  const records = await Promise.all(requests.map((request) => prisma.assetGeneration.create({ data: { taskId: task.taskId, assetId: request.id, prompt: request.prompt, provider: dbProvider, status: "pending" } })));
+  const records = await Promise.all(
+    requests.map((request) =>
+      prisma.assetGeneration.create({
+        data: { taskId: task.taskId, assetId: request.id, prompt: request.prompt, provider: dbProvider, status: "pending" },
+      }),
+    ),
+  );
+
   try {
     let result: AgentResult;
-    let assets: Awaited<ReturnType<typeof validateCliAssets>>;
+    const processedAssets: Array<{ assetId: string; prompt: string; path: string; relativeUrl: string; provider: string; status: "generated" }> = [];
+    const assetMapAdditions: Array<{ id: string; url: string; type: "image"; subtype: string; aspect_ratio: string; prompt: string }> = [];
+
     if (assetProvider === "skills-image2") {
-      result = await generateSkillsImage2Assets(task, requests, settings);
-      assets = await validateCliAssets(task.workspace, requests, "skills-image2");
+      const baseUrl = String(settings.image2BaseUrl || "").trim();
+      const model = String(settings.image2Model || "").trim();
+      const apiKey = String(settings.image2ApiKey || "");
+      if (!apiKey) throw new Error("skills-image2 缺少 API Key，请在设置抽屉配置兼容生图 API URL 和 API Key。");
+      if (!baseUrl) throw new Error("skills-image2 缺少 API URL，请在设置抽屉配置兼容 Image API 地址。");
+      if (!model) throw new Error("skills-image2 缺少模型名称，请在设置抽屉填写生图模型名。");
+
+      await acquireApiCall("skills-image2");
+      const workspaceRelative = path.relative(config.productionRoot, path.resolve(task.workspace)).split(path.sep).join("/");
+      const hostRes = await dispatchHostMedia({
+        kind: "image-generate",
+        baseUrl,
+        apiKey,
+        model,
+        workspaceRelative,
+        requests,
+        timeoutMs: config.agentTimeoutMs,
+      });
+
+      const postResults = await Promise.all(
+        requests.map(async (req) => {
+          const rawPath = path.join(task.workspace, "work", "raw-assets", `${req.id}.png`);
+          const rawBytes = await readFile(rawPath);
+          const post = await postProcessBitmapIntoPackage(rawBytes, req, targetPackageDir);
+          return { req, post };
+        }),
+      );
+
+      for (const { req, post } of postResults) {
+        processedAssets.push({
+          assetId: req.id,
+          prompt: req.prompt,
+          path: post.outputAbs,
+          relativeUrl: post.relativeUrl,
+          provider: "skills-image2",
+          status: "generated",
+        });
+        if (!post.relativeUrl.startsWith("cover/")) {
+          assetMapAdditions.push({
+            id: req.id,
+            url: post.relativeUrl,
+            type: "image",
+            subtype: post.subtype,
+            aspect_ratio: post.aspectRatio,
+            prompt: req.prompt,
+          });
+        }
+      }
+
+      await writeFile(
+        path.join(task.workspace, "work", "asset-generation.json"),
+        JSON.stringify(
+          {
+            provider: "skills-image2",
+            assets: processedAssets.map((a) => ({ id: a.assetId, prompt: a.prompt, path: a.relativeUrl, tool: "skills-image2" })),
+          },
+          null,
+          2,
+        ),
+        "utf8",
+      );
+
+      result = {
+        sessionId: task.sessionId || "",
+        mode: "skills-image2",
+        exitCode: 0,
+        output: hostRes.message,
+        events: processedAssets.map((a) => ({
+          type: "image_generation",
+          toolName: "skills-image2",
+          text: `${a.assetId} -> ${a.relativeUrl}`,
+          status: "completed",
+          at: new Date().toISOString(),
+        })),
+      };
     } else {
-      const providerRuntime = runtime.id === "codex-cli" ? runtime : await import("./runtime.js").then(({ createRuntime }) => createRuntime("codex-cli"));
-      const separateCodexSession = runtime.id !== providerRuntime.id;
+      const providerRuntime =
+        runtime.id === "codex-cli" ? runtime : await import("./runtime.js").then(({ createRuntime }) => createRuntime("codex-cli"));
       const assetTask: AgentTask = {
         ...task,
-        ...(separateCodexSession ? { taskId: `${task.taskId}:imagegen`, sessionId: undefined, onSessionId: undefined, onEvent: undefined } : {}),
-        stage: "assets", assetRequests: requests, assetProvider: "codex-imagegen",
+        taskId: `${task.taskId}-imagegen`,
+        sessionId: undefined,
+        onSessionId: undefined,
+        stage: "assets",
+        assetRequests: requests,
+        assetProvider: "codex-imagegen",
       };
+      await mkdir(path.join(task.workspace, "work", "raw-assets"), { recursive: true });
       const sessionId = await providerRuntime.createSession(assetTask);
       const codexResult = await providerRuntime.executeTask(assetTask, sessionId);
-      if (codexResult.output.includes("Image generation is not enabled for this group")) throw new Error("Codex 内置 ImageGen 当前提供方未开通（HTTP 403）；请切换图像提供方或更换 Codex 账户配置。");
-      if (codexResult.exitCode !== 0 || !codexResult.sessionId) throw new Error(`Codex ImageGen failed: ${codexResult.output.slice(-4000)}`);
-      assets = await validateCliAssets(task.workspace, requests, "codex-imagegen");
+      if (codexResult.output.includes("Image generation is not enabled for this group")) {
+        throw new Error("Codex 内置 ImageGen 当前提供方未开通（HTTP 403）；请在设置中切换到兼容 Image API 或更换已开通生图权限的账号。");
+      }
+      if (codexResult.exitCode !== 0 || !codexResult.sessionId) {
+        throw new Error(`Codex ImageGen failed: ${codexResult.output.slice(-4000)}`);
+      }
+
+      for (const req of requests) {
+        const candidates = [
+          path.join(task.workspace, "work", "raw-assets", `${req.id}.png`),
+          path.join(task.workspace, "work", "raw-assets", `${req.id}.jpg`),
+          path.join(task.workspace, "work", "raw-assets", `${req.id}.webp`),
+          path.join(targetPackageDir, "assets", `${req.id}.png`),
+          path.join(targetPackageDir, "assets", `${req.id}.jpg`),
+          path.join(task.workspace, "assets", `${req.id}.png`),
+        ];
+        let foundFile = "";
+        for (const c of candidates) {
+          if (await access(c).then(() => true, () => false)) {
+            foundFile = c;
+            break;
+          }
+        }
+        if (!foundFile) {
+          throw new Error(`Codex ImageGen did not write expected image file for asset "${req.id}"`);
+        }
+        const rawBytes = await readFile(foundFile);
+        const post = await postProcessBitmapIntoPackage(rawBytes, req, targetPackageDir);
+        processedAssets.push({
+          assetId: req.id,
+          prompt: req.prompt,
+          path: post.outputAbs,
+          relativeUrl: post.relativeUrl,
+          provider: "codex-imagegen",
+          status: "generated",
+        });
+        if (!post.relativeUrl.startsWith("cover/")) {
+          assetMapAdditions.push({
+            id: req.id,
+            url: post.relativeUrl,
+            type: "image",
+            subtype: post.subtype,
+            aspect_ratio: post.aspectRatio,
+            prompt: req.prompt,
+          });
+        }
+      }
       result = { ...codexResult, mode: "codex-imagegen", sessionId: task.sessionId || codexResult.sessionId };
     }
-    for (let index = 0; index < assets.length; index++) await prisma.assetGeneration.update({ where: { id: records[index]!.id }, data: { status: "generated", outputPath: assets[index]!.path } });
-    return { assets, result };
+
+    if (assetMapAdditions.length > 0 && !options?.deferManifestWrite) {
+      await upsertAssetMapEntries(targetPackageDir, assetMapAdditions);
+      if (task.gameSlug) await syncPlatformRuntimeFiles(targetPackageDir, task.gameSlug, task.renderMode === "3d" ? "3d" : "2d");
+    }
+
+    for (let index = 0; index < processedAssets.length; index++) {
+      await prisma.assetGeneration.update({
+        where: { id: records[index]!.id },
+        data: { status: "generated", outputPath: processedAssets[index]!.path },
+      });
+    }
+    return { assets: processedAssets, assetMapAdditions, result };
   } catch (error) {
-    await prisma.assetGeneration.updateMany({ where: { id: { in: records.map((record) => record.id) } }, data: { status: "failed", error: error instanceof Error ? error.message : String(error) } });
+    await prisma.assetGeneration.updateMany({
+      where: { id: { in: records.map((record) => record.id) } },
+      data: { status: "failed", error: error instanceof Error ? error.message : String(error) },
+    });
     throw error;
   }
 }
 
-async function generateSkillsImage2Assets(task: AgentTask, requests: AssetRequest[], settings: Record<string, unknown>): Promise<AgentResult> {
-  const baseUrl = String(settings.image2BaseUrl || "").trim();
-  const model = String(settings.image2Model || "").trim();
-  const apiKey = String(settings.image2ApiKey || "");
-  if (!apiKey) throw new Error("skills-image2 缺少 API Key，请在设置页配置 API URL 和 API Key。");
-  if (!baseUrl) throw new Error("skills-image2 缺少 API URL，请在设置页配置兼容的 Image API 地址。");
-  if (!model) throw new Error("skills-image2 缺少模型名称，请在设置页填写网关支持的图像模型。");
-  let parsed: URL;
-  try { parsed = new URL(baseUrl); } catch { throw new Error("skills-image2 API URL 无效。"); }
-  const localHttp = parsed.protocol === "http:" && ["localhost", "127.0.0.1", "::1"].includes(parsed.hostname);
-  if ((parsed.protocol !== "https:" && !localHttp) || parsed.username || parsed.password || parsed.search || parsed.hash) throw new Error("skills-image2 API URL 必须使用 HTTPS（localhost 可用 HTTP），且不能包含凭证、查询参数或片段。");
+export type Planned3dAssets = {
+  library3dIds?: string[];
+  blenderModels?: Array<{ id?: string; description?: string; script?: string }>;
+};
 
-  const skillRoot = path.join(config.skillsRoot, "skills-image2", ".agents", "skills", "gpt-image-2");
-  const modeScript = path.join(skillRoot, "scripts", "check-mode.js");
-  const generationScript = path.join(skillRoot, "scripts", "generate.js");
-  await readFile(path.join(skillRoot, "SKILL.md"), "utf8");
-  await Promise.all([readFile(modeScript), readFile(generationScript)]);
-
-  const reportsRoot = path.join(task.workspace, "reports");
-  const executionRoot = await mkdtemp(path.join(reportsRoot, ".skills-image2-run-"));
-  if (!isWithin(path.resolve(task.workspace), path.resolve(executionRoot))) throw new Error("Image skill execution directory escaped the game workspace.");
-  const env: NodeJS.ProcessEnv = {
-    ...cliInheritedEnvironment,
-    OPENAI_API_KEY: apiKey,
-    OPENAI_BASE_URL: baseUrl.replace(/\/$/, ""),
-    OPENAI_IMAGE_MODEL: model,
-    ENABLE_GARDEN_IMAGEGEN: "1",
-    HOME: executionRoot,
-    USERPROFILE: executionRoot,
-  };
-  try {
-    const mode = await runLocalProcess(process.execPath, [modeScript, "--json"], executionRoot, 15_000, env);
-    if (mode.code !== 0) throw new Error(`skills-image2 模式检测失败：${mode.output.slice(-2000)}`);
-    let modeResult: Record<string, unknown>;
-    try { modeResult = JSON.parse(mode.output.trim()); } catch { throw new Error("skills-image2 模式检测未返回有效 JSON。"); }
-    if (modeResult.mode !== "A" || modeResult.has_api_key !== true || modeResult.base_url !== env.OPENAI_BASE_URL || modeResult.model !== model) throw new Error("skills-image2 未进入严格 Mode A，拒绝继续，以免回退到其他图像生成方式。");
-
-    const generatedEntries: Array<{ id: string; prompt: string; path: string; tool: string }> = [];
-    for (const request of requests) {
-      await acquireApiCall("skills-image2");
-      const imagePath = path.join(task.workspace, "assets", `${request.id}.png`);
-      const stamp = new Date().toISOString().replace(/[-:TZ.]/g, "").slice(0, 14);
-      const promptPath = path.join(task.workspace, "garden-gpt-image-2", "prompt", `${request.id}-${stamp}.md`);
-      const generated = await runLocalProcess(process.execPath, [generationScript, "--prompt", request.prompt, "--image", imagePath, "--prompt-output", promptPath, "--model", model], executionRoot, config.agentTimeoutMs, env);
-      if (generated.code !== 0) throw new Error(`skills-image2 图片生成失败（${request.id}）：${generated.output.slice(-4000)}`);
-      generatedEntries.push({ id: request.id, prompt: request.prompt, path: `assets/${request.id}.png`, tool: "skills-image2" });
-    }
-    const manifestPath = path.join(task.workspace, "reports", "asset-generation.json");
-    let previous: { provider?: string; assets?: Array<Record<string, unknown>> } = {};
-    try { previous = JSON.parse(await readFile(manifestPath, "utf8")); } catch { /* The first skills-image2 run has no prior manifest. */ }
-    const retained = Array.isArray(previous.assets) ? previous.assets.filter((item) => !requests.some((request) => request.id === item.id)) : [];
-    await writeFile(manifestPath, JSON.stringify({ provider: "skills-image2", assets: [...retained, ...generatedEntries] }, null, 2), "utf8");
-    return {
-      sessionId: task.sessionId || "",
-      mode: "skills-image2",
-      exitCode: 0,
-      output: `skills-image2 Mode A generated ${generatedEntries.length} image(s) with configured endpoint and model ${model}.`,
-      events: generatedEntries.map((entry) => ({ type: "image_generation", toolName: "skills-image2", text: `${entry.id}: ${entry.path}`, status: "completed", at: new Date().toISOString() })),
-    };
-  } finally {
-    await rm(executionRoot, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+export function formatPlanned3dAssetsSummary(plan: Planned3dAssets): string[] {
+  const lines: string[] = [];
+  const libIds = Array.isArray(plan.library3dIds) ? plan.library3dIds.map((x) => String(x || "").trim()).filter(Boolean) : [];
+  for (const id of libIds) {
+    lines.push(`  - 3D Library Model \`model_${id.replace(/[^a-zA-Z0-9_-]/g, "_")}\` -> \`assets/models/${id}.glb\``);
   }
+  const blenderList = Array.isArray(plan.blenderModels) ? plan.blenderModels : [];
+  for (const b of blenderList) {
+    const rawId = String(b?.id || "").replace(/[^a-zA-Z0-9_-]/g, "-").slice(0, 48);
+    if (rawId) lines.push(`  - Blender 3D Model \`model_${rawId}\` -> \`assets/models/${rawId}.glb\` (provide Three.js Mesh fallback if absent)`);
+  }
+  return lines;
+}
+
+export async function prepare3dAssetsForPackage(options: {
+  taskId: string;
+  workspace: string;
+  packageDir: string;
+  gameSlug: string;
+  plan: Planned3dAssets;
+  blenderPath?: string;
+  deferManifestWrite?: boolean;
+}): Promise<{
+  summaryLines: string[];
+  mapEntries: Array<{ id: string; url: string; type: "animation"; subtype: string; aspect_ratio: string; prompt: string }>;
+  count: number;
+}> {
+  const summaryLines: string[] = [];
+  const mapEntries: Array<{ id: string; url: string; type: "animation"; subtype: string; aspect_ratio: string; prompt: string }> = [];
+
+  const libIds = Array.isArray(options.plan.library3dIds)
+    ? options.plan.library3dIds.map((x) => String(x || "").trim()).filter(Boolean)
+    : [];
+
+  if (libIds.length > 0) {
+    const copied = await copyLibraryModelsToPackage(libIds, options.packageDir);
+    for (const item of copied) {
+      mapEntries.push({
+        id: `model_${item.id.replace(/[^a-zA-Z0-9_-]/g, "_")}`,
+        url: item.relativeUrl,
+        type: "animation",
+        subtype: `glb-${item.entry.category}`,
+        aspect_ratio: "1:1",
+        prompt: `Local 3D library model ${item.id}: ${item.entry.description}`,
+      });
+      summaryLines.push(
+        `  - 3D Library Model \`model_${item.id.replace(/[^a-zA-Z0-9_-]/g, "_")}\` -> \`${item.relativeUrl}\` (clips: ${item.entry.animations.join(", ") || "none"})`,
+      );
+    }
+  }
+
+  const blenderList = Array.isArray(options.plan.blenderModels) ? options.plan.blenderModels : [];
+  const workspaceRelative = path.relative(config.productionRoot, path.resolve(options.workspace)).split(path.sep).join("/");
+  const pkgRelativeToSlot = path.relative(path.resolve(options.workspace), path.resolve(options.packageDir)).split(path.sep).join("/");
+
+  const blenderJobs = blenderList
+    .map((bItem) => ({
+      bItem,
+      rawId: String(bItem?.id || "").replace(/[^a-zA-Z0-9_-]/g, "-").slice(0, 48),
+    }))
+    .filter((entry) => Boolean(entry.rawId));
+
+  let blenderCursor = 0;
+  const blenderConcurrency = Math.min(2, Math.max(1, blenderJobs.length));
+  const runBlenderWorker = async () => {
+    while (blenderCursor < blenderJobs.length) {
+      const idx = blenderCursor++;
+      const { bItem, rawId } = blenderJobs[idx]!;
+      const scriptRel = String(bItem?.script || `work/blender/${rawId}.py`).replaceAll("\\", "/");
+      const scriptAbs = path.join(options.workspace, ...scriptRel.split("/"));
+      const hasScript = await access(scriptAbs).then(() => true, () => false);
+      if (!hasScript) continue;
+
+      const outRelInPkg = `assets/models/${rawId}.glb`;
+      const outRelInSlot = `${pkgRelativeToSlot}/${outRelInPkg}`;
+      try {
+        const exported = await dispatchHostMedia({
+          kind: "blender-export",
+          blenderPath: options.blenderPath,
+          workspaceRelative,
+          scriptRelative: scriptRel,
+          outputRelative: outRelInSlot,
+          timeoutMs: 120_000,
+        });
+        mapEntries.push({
+          id: `model_${rawId}`,
+          url: outRelInPkg,
+          type: "animation",
+          subtype: "glb-blender",
+          aspect_ratio: "1:1",
+          prompt: String(bItem?.description || `Blender procedural 3D model ${rawId}`),
+        });
+        summaryLines.push(
+          `  - Blender 3D Model \`model_${rawId}\` -> \`${outRelInPkg}\` (${exported.glbStats?.triangleCount ?? 0} tris)`,
+        );
+      } catch (err) {
+        summaryLines.push(
+          `  - [Fallback to Three.js Mesh] Blender model \`${rawId}\` skipped (${err instanceof Error ? err.message : String(err)}); build procedural geometry in Three.js instead.`,
+        );
+      }
+    }
+  };
+  if (blenderJobs.length > 0) {
+    await Promise.all(Array.from({ length: blenderConcurrency }, () => runBlenderWorker()));
+  }
+
+  if (mapEntries.length > 0 && !options.deferManifestWrite) {
+    await upsertAssetMapEntries(options.packageDir, mapEntries);
+    await syncPlatformRuntimeFiles(options.packageDir, options.gameSlug, "3d");
+  }
+
+  return { summaryLines, mapEntries, count: mapEntries.length };
 }

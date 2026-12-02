@@ -16,6 +16,7 @@ export type SdkProviderStatus = {
 export type SdkExecuteOptions = {
   taskId: string; workspace: string; prompt: string;
   sessionId?: string; model?: string; reasoningEffort?: string;
+  isolateMcpServers?: boolean; imagePaths?: string[];
   executablePath?: string; env?: NodeJS.ProcessEnv; signal: AbortSignal;
   onSessionId?: (id: string) => void | Promise<void>;
   onEvent?: (event: CliEvent) => void | Promise<void>;

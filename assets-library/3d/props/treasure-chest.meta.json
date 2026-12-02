@@ -1,0 +1,13 @@
+{
+  "name": "Treasure Chest",
+  "tags": [
+    "chest",
+    "goal",
+    "loot",
+    "box",
+    "container",
+    "animated"
+  ],
+  "description": "Stylized wooden & gold-trimmed chest with Open animation.",
+  "source": "seed"
+}

@@ -4,7 +4,9 @@ import { asText, field, object, request, Row, rows } from './api';
 import { BatchCanvas } from './components/BatchCanvas';
 import { ActiveDrawer, CommandHeader } from './components/CommandHeader';
 import { Drawer } from './components/Drawer';
+import { LaunchModalContent, type LaunchPayload } from './components/LaunchModalContent';
 import { LogsDrawerContent } from './components/LogsDrawerContent';
+import { ModelLibraryDrawerContent } from './components/ModelLibraryDrawerContent';
 import { Button } from './components/primitives';
 import { SettingsDrawerContent } from './components/SettingsDrawerContent';
 import { useTheme } from './hooks/useTheme';
@@ -26,6 +28,7 @@ export default function App() {
 
   const [selectedBatchId, setSelectedBatchId] = useState<string>('');
   const [selectedTaskId, setSelectedTaskId] = useState<string>('');
+  const [selectedIdeaIds, setSelectedIdeaIds] = useState<string[]>([]);
   const [activeDrawer, setActiveDrawer] = useState<ActiveDrawer>(null);
   const [toast, setToast] = useState('');
 
@@ -124,6 +127,10 @@ export default function App() {
     [tasks],
   );
 
+  const toggleIdeaId = useCallback((ideaId: string) => {
+    setSelectedIdeaIds((prev) => (prev.includes(ideaId) ? prev.filter((id) => id !== ideaId) : [...prev, ideaId]));
+  }, []);
+
   const act = useCallback(
     async (path: string, method = 'POST', body?: Row) => {
       setBusy(true);
@@ -142,14 +149,20 @@ export default function App() {
     [refresh],
   );
 
-  const startProduction = useCallback(async () => {
-    if (busy) return;
-    const result = await act('/production/start', 'POST');
-    if (result?.batch?.id) {
-      setSelectedBatchId(String(result.batch.id));
-      setSelectedTaskId('');
-    }
-  }, [busy, act]);
+  const launchProduction = useCallback(
+    async (payload: LaunchPayload) => {
+      if (busy) return;
+      const result = await act('/production/start', 'POST', payload as unknown as Row);
+      if (result?.batch?.id) {
+        setSelectedBatchId(String(result.batch.id));
+        setSelectedTaskId('');
+        if (payload.mode === 'select') setSelectedIdeaIds([]);
+        setActiveDrawer(null);
+        setToast(`已创建 ${asText(result.batch.code, '新批次')} 并启动单款独立流水线`);
+      }
+    },
+    [busy, act],
+  );
 
   const allLogs = logs.length ? logs : rows(dashboard.activity);
   const hasLogAlerts = useMemo(
@@ -178,7 +191,7 @@ export default function App() {
         theme={theme}
         onToggleTheme={toggleTheme}
         onExitStudio={() => setSelectedTaskId('')}
-        onStartProduction={() => void startProduction()}
+        onStartProduction={() => setActiveDrawer('launch')}
         onPause={() => void act('/production/pause')}
         onResume={() => void act('/production/resume')}
         onOpenTaskById={openTaskById}
@@ -216,7 +229,7 @@ export default function App() {
               maxRepairs={maxRepairs}
               busy={busy}
               onSelectTask={(task) => setSelectedTaskId(String(task.id))}
-              onStartProduction={() => void startProduction()}
+              onStartProduction={() => setActiveDrawer('launch')}
               onOpenIdeas={() => setActiveDrawer('ideas')}
               onOpenLogs={() => setActiveDrawer('logs')}
               onOpenSettings={() => setActiveDrawer('settings')}
@@ -225,25 +238,61 @@ export default function App() {
         </div>
       )}
 
+      {/* LAUNCH PRODUCTION DRAWER */}
+      <Drawer
+        open={activeDrawer === 'launch'}
+        onClose={() => setActiveDrawer(null)}
+        eyebrow="AUTONOMOUS PRODUCTION LAUNCHER"
+        title="配置并启动游戏生产"
+        subtitle="支持 1 款快速打样、批量抽签、创意库精准勾选与手写新创意；每款游戏独立完成 2D/3D 素材、代码、审核修复与导出"
+        size="lg"
+      >
+        <LaunchModalContent
+          selectedIdeaIds={selectedIdeaIds}
+          onClearSelectedIdeas={() => setSelectedIdeaIds([])}
+          onOpenIdeasPicker={() => setActiveDrawer('ideas')}
+          onLaunch={launchProduction}
+          busy={busy}
+        />
+      </Drawer>
+
       {/* IDEAS LIBRARY DRAWER */}
       <Drawer
         open={activeDrawer === 'ideas'}
         onClose={() => setActiveDrawer(null)}
         eyebrow="SOURCE IDEAS LEDGER"
         title="创意玩法库"
-        subtitle="按源 CSV 规则事务预留（仅调用次数为 0 的不重复创意可进入批次，不改动原表）"
+        subtitle="支持勾选任意可分配创意直接投产（不改动源 CSV 表）"
         size="xl"
       >
-        <IdeasLibrary embedded onOpenTaskId={openTaskById} />
+        <IdeasLibrary
+          embedded
+          selectedIdeaIds={selectedIdeaIds}
+          onToggleIdeaId={toggleIdeaId}
+          onLaunchSelected={() => setActiveDrawer('launch')}
+          onOpenTaskId={openTaskById}
+        />
+      </Drawer>
+
+      {/* 3D MODEL LIBRARY DRAWER */}
+      <Drawer
+        open={activeDrawer === 'models3d'}
+        onClose={() => setActiveDrawer(null)}
+        eyebrow="LOCAL 3D ASSET REPOSITORY"
+        title="本地 3D 模型素材库 (.glb)"
+        subtitle="自动解析骨骼动画与网格信息，供 Three.js 3D 游戏直接复用复杂角色/生物，简单场地与道具可配合 Blender 生成"
+        size="xl"
+      >
+        <ModelLibraryDrawerContent />
       </Drawer>
 
       {/* LOGS & SUPERVISOR DRAWER */}
       <Drawer
         open={activeDrawer === 'logs'}
         onClose={() => setActiveDrawer(null)}
-        eyebrow="TELEMETRY & SUPERVISOR"
-        title="运行日志与监督器诊断"
-        subtitle="工作流调度、Worker 阶段推进、批次统一审核与租约恢复事件"
+        eyebrow="TELEMETRY & DIAGNOSTICS"
+        title="运行日志与流水线诊断"
+        subtitle="单款闭环阶段推进、包外自动化审核与租约恢复事件"
         size="xl"
       >
         <LogsDrawerContent
@@ -259,8 +308,8 @@ export default function App() {
         open={activeDrawer === 'settings'}
         onClose={() => setActiveDrawer(null)}
         eyebrow="PLATFORM CONFIGURATION"
-        title="平台设置与本机 SDK 执行器"
-        subtitle="配置官方 Agent SDK 模型目录、图像生成提供方与批次并发策略"
+        title="平台设置、生图通道与 3D 建模环境"
+        subtitle="配置官方 Agent SDK、宿主机兼容生图连通性测试、Blender 路径与并发策略"
         size="lg"
       >
         <SettingsDrawerContent

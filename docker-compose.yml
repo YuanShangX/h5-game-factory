@@ -8,6 +8,7 @@ x-platform-environment: &platform-environment
   AGENT_MODEL: ${AGENT_MODEL:-}
   AGENT_REASONING_EFFORT: ${AGENT_REASONING_EFFORT:-}
   SOURCE_DIR: /app/source
+  ASSETS_LIBRARY_DIR: /app/assets-library
   SKILLS_ROOT: /app/source/skills
   GLOBAL_PROMPT_PATH: /app/source/prompts/Global-Prompt.md
   IDEAS_CSV: /app/source/ideas/创意玩法清单.csv
@@ -61,6 +62,7 @@ services:
       PORT: 4000
     volumes:
       - ./source:/app/source:ro
+      - ./assets-library:/app/assets-library
       - ./batches:/app/batches
       - ./logs:/app/logs
     ports:
@@ -89,6 +91,7 @@ services:
       PLATFORM_ROLE: worker
     volumes:
       - ./source:/app/source:ro
+      - ./assets-library:/app/assets-library
       - ./batches:/app/batches
       - ./logs:/app/logs
     command: ["npm", "run", "worker", "--workspace", "server"]
